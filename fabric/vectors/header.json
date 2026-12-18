@@ -1,0 +1,84 @@
+{
+  "_spec": "header-hash/\u65b9\u6848A",
+  "_ref": "py/ref.py",
+  "cases": [
+    {
+      "name": "min",
+      "chain_id": "",
+      "height": 0,
+      "prev": "0000000000000000000000000000000000000000000000000000000000000000",
+      "txroot": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ts": 0,
+      "expect": {
+        "blake3": "2c842588c47994ae0f0abdf13fef61bdb2401193af6996ed22d9a3987f2efe0f",
+        "sha256": "b393978842a0fa3d3e1470196f098f473f9678e72463cb65ec4ab5581856c2e4",
+        "sha3": "56f3eace85399bd5c9f3b5ee3e00b0cbbaad98a04f80174c0efcc1b4fe943857"
+      }
+    },
+    {
+      "name": "x1-h1",
+      "chain_id": "x1",
+      "height": 1,
+      "prev": "1111111111111111111111111111111111111111111111111111111111111111",
+      "txroot": "2222222222222222222222222222222222222222222222222222222222222222",
+      "ts": 1794849186,
+      "expect": {
+        "blake3": "eff8be2de6c9bf960f2bf72af6a2b9888f013a51851fc62ed7044ac0d705287a",
+        "sha256": "c895e4f801b137c9b7883d7e0c17d2864ba0ce10c2907be9708229b9769cda51",
+        "sha3": "728a44199bd32c8f597688e1b88aba0bdfb769151b61bd1f1f9548f2c2011031"
+      }
+    },
+    {
+      "name": "y-h7",
+      "chain_id": "y",
+      "height": 7,
+      "prev": "abababababababababababababababababababababababababababababababab",
+      "txroot": "3535353535353535353535353535353535353535353535353535353535353535",
+      "ts": 1794849186,
+      "expect": {
+        "blake3": "4e42d9c5b1268a855760a99ede1a65411a1c446592ed39582980200140e25238",
+        "sha256": "b9a4aaacc6c9b35c19173327205ed72450638b56b7c9c5cdc4abf44849ea3f63",
+        "sha3": "ebf3a2c104da8801ce46e60ca5fd7def5a0495bf98f1f6c8599c143ac6e6f80a"
+      }
+    },
+    {
+      "name": "chain-id-8B",
+      "chain_id": "aaaaaaaa",
+      "height": 18446744073709551615,
+      "prev": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "txroot": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "ts": 9223372036854775807,
+      "expect": {
+        "blake3": "75cc7058bb8f9a152fb0252ac5e5ceb506f535e310c14e105bca8b9289033322",
+        "sha256": "5373630a6ab312905903cf84ae2dba083c730e735c962245d8efbeea0d5c5561",
+        "sha3": "2d080fb8082aba28d081417829e86ae1ea5631ce652617fb368d0e0990b7ee36"
+      }
+    },
+    {
+      "name": "non-ascii",
+      "chain_id": "\u94fe1",
+      "height": 1000,
+      "prev": "bc19d33d5bd572c51c650d503f4894f4149dcbfb2337f49248e741bef3446420",
+      "txroot": "88f4812e6f902f2b0c3046ee5c58900d966c9c854a0bcf32f9aba3b1e4f01354",
+      "ts": 1700000000,
+      "expect": {
+        "blake3": "73de801782a184122f41f72aca01655c2e687f0a922d4a915d96f4134c213a78",
+        "sha256": "a710ba6b45571ee457018455fe39dc40cdad94a144f873d8ac82aa216804582d",
+        "sha3": "be672790cb82e34c3f0422bb77c233497b4e662a3a2cb3e917f7aa2d913773ed"
+      }
+    },
+    {
+      "name": "x254",
+      "chain_id": "x254",
+      "height": 4096,
+      "prev": "d08ea6a41fd73f6e65baf35d94c1cf0b8ef5f8b2e71703daf31b4a61effc3596",
+      "txroot": "e889b807ec5ae8f5f5a187ba9b21f536a3bc036d81b578294559d2f0277e98b7",
+      "ts": 1767225600,
+      "expect": {
+        "blake3": "fc574d3571f421b7655287e593b081c96cadf64ec07b762eaf496ed69a99f518",
+        "sha256": "286e376483506f7614461d4e64fbf5293d2281d31912f557c7bed3b8287df679",
+        "sha3": "bcb38313aabcf3fec3020468521d535498eb5bf7101df41b1a21d6eecff31028"
+      }
+    }
+  ]
+}

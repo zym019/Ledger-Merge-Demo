@@ -1,0 +1,99 @@
+{
+  "_spec": "txroot/\u65b9\u6848A",
+  "_ref": "py/ref.py",
+  "cases": [
+    {
+      "name": "depth16-n1",
+      "depth": 16,
+      "txids": [
+        "95cd603fe577fa9548ec0c9b50b067566fe07c8af6acba45f6196f3a15d511f6"
+      ],
+      "expect": {
+        "blake3": "682a1364eef80b1829329eceadc2edea7b0e92f13656c4c6cc710e1917ffbfbc",
+        "sha256": "c8f0e0ac492f156c269a6f03357af4187f7b199842503724fee8b9637996d928",
+        "sha3": "3ae6ed764cb3f139c7a0dbae183bcca1591094e190764ce7cfd9ac6db528d6c7"
+      }
+    },
+    {
+      "name": "depth16-n2",
+      "depth": 16,
+      "txids": [
+        "95cd603fe577fa9548ec0c9b50b067566fe07c8af6acba45f6196f3a15d511f6",
+        "709b55bd3da0f5a838125bd0ee20c5bfdd7caba173912d4281cae816b79a201b"
+      ],
+      "expect": {
+        "blake3": "ebe46bb1c105a8c8b01d362fd00048ba0f50608bb3b7893641acca4f2a1322eb",
+        "sha256": "c058d7feb87226223254caedd7b4a397e492ba08eb488ba0fe2fa82b35eab860",
+        "sha3": "5807a9de254c700b89ee18c586e650a8a0e4343934125077e9b0e1d740951a24"
+      }
+    },
+    {
+      "name": "depth16-n5",
+      "depth": 16,
+      "txids": [
+        "95cd603fe577fa9548ec0c9b50b067566fe07c8af6acba45f6196f3a15d511f6",
+        "709b55bd3da0f5a838125bd0ee20c5bfdd7caba173912d4281cae816b79a201b",
+        "27ca64c092a959c7edc525ed45e845b1de6a7590d173fd2fad9133c8a779a1e3",
+        "1f3cb18e896256d7d6bb8c11a6ec71f005c75de05e39beae5d93bbd1e2c8b7a9",
+        "41b637cfd9eb3e2f60f734f9ca44e5c1559c6f481d49d6ed6891f3e9a086ac78"
+      ],
+      "expect": {
+        "blake3": "9da33a161f7ec82f996f4614084ebebaa09d17d163b8bd48373a0b86c7ce8442",
+        "sha256": "7fe733d45d982c995a17aed978e562a849491096739d2da0c423e8e3d1c88b82",
+        "sha3": "21104c82edf3a0f221beff50358422968f45fccc7ed4ad0a375a5abcd10ec569"
+      }
+    },
+    {
+      "name": "depth16-n8",
+      "depth": 16,
+      "txids": [
+        "95cd603fe577fa9548ec0c9b50b067566fe07c8af6acba45f6196f3a15d511f6",
+        "709b55bd3da0f5a838125bd0ee20c5bfdd7caba173912d4281cae816b79a201b",
+        "27ca64c092a959c7edc525ed45e845b1de6a7590d173fd2fad9133c8a779a1e3",
+        "1f3cb18e896256d7d6bb8c11a6ec71f005c75de05e39beae5d93bbd1e2c8b7a9",
+        "41b637cfd9eb3e2f60f734f9ca44e5c1559c6f481d49d6ed6891f3e9a086ac78",
+        "a8c0cce8bb067e91cf2766c26be4e5d7cfba3d3323dc19d08a834391a1ce5acf",
+        "d20a624740ce1b7e2c74659bb291f665c021d202be02d13ce27feb067eeec837",
+        "281b9dba10658c86d0c3c267b82b8972b6c7b41285f60ce2054211e69dd89e15"
+      ],
+      "expect": {
+        "blake3": "85c844ed079bde5853e11c7f9c875d23c6f4d38f1daa1746a165f11cf289626f",
+        "sha256": "f2e9f602e233723d3335ac566e93648b272ca40567921e364233932aae2831ec",
+        "sha3": "4599cf9af643c3c34a9cbc371335a58ddfb5e7feb3dd4983a7d84e744e494379"
+      }
+    },
+    {
+      "name": "depth4-n3",
+      "depth": 4,
+      "txids": [
+        "95cd603fe577fa9548ec0c9b50b067566fe07c8af6acba45f6196f3a15d511f6",
+        "709b55bd3da0f5a838125bd0ee20c5bfdd7caba173912d4281cae816b79a201b",
+        "27ca64c092a959c7edc525ed45e845b1de6a7590d173fd2fad9133c8a779a1e3"
+      ],
+      "expect": {
+        "blake3": "7617fdd682fbf4d9a94df0e9493feebffb0951f8060480aa02cbd29678c03255",
+        "sha256": "2ec5cb85f499a77b509f66a08e1e0f60490d35db6356b259c52ccba90cab939e",
+        "sha3": "d39d5ee0d93f26c285d510d9776d8ca91dccff89a5d1cf350f101ee4e96c198b"
+      }
+    },
+    {
+      "name": "depth8-n8",
+      "depth": 8,
+      "txids": [
+        "95cd603fe577fa9548ec0c9b50b067566fe07c8af6acba45f6196f3a15d511f6",
+        "709b55bd3da0f5a838125bd0ee20c5bfdd7caba173912d4281cae816b79a201b",
+        "27ca64c092a959c7edc525ed45e845b1de6a7590d173fd2fad9133c8a779a1e3",
+        "1f3cb18e896256d7d6bb8c11a6ec71f005c75de05e39beae5d93bbd1e2c8b7a9",
+        "41b637cfd9eb3e2f60f734f9ca44e5c1559c6f481d49d6ed6891f3e9a086ac78",
+        "a8c0cce8bb067e91cf2766c26be4e5d7cfba3d3323dc19d08a834391a1ce5acf",
+        "d20a624740ce1b7e2c74659bb291f665c021d202be02d13ce27feb067eeec837",
+        "281b9dba10658c86d0c3c267b82b8972b6c7b41285f60ce2054211e69dd89e15"
+      ],
+      "expect": {
+        "blake3": "e1c080ef69dfe30c6f9d18716925b98135fea086d0eba61801de970bd51c9ddd",
+        "sha256": "e67c865dceb51ccc00125b92742dc18cee45213a52982392d94c9598b7e65c2e",
+        "sha3": "29bf5aa59ee544343f45223b344afeedc0c6265bfd99a6508cc7e9604c53f858"
+      }
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+syntax = "proto3";
+package pocdemo.chain;
+option go_package = "pocdemo2/gen/chainpb";
+message TxIn {
+  bytes ref = 1;
+  uint32 index = 2;
+  string src = 3;
+  bytes permit = 4;
+  string auth_kind = 5;
+}
+message TxOut {
+  uint64 amount = 1;
+  bytes addr = 2;
+  string dst = 3;
+}
+message AuthPayload {
+  string op = 1;
+  string chain = 2;
+  uint64 amount = 3;
+  uint64 expiry_height = 4;
+  bytes nonce = 5;
+}
+message Auth {
+  AuthPayload payload = 1;
+  string kind = 2;
+  string method = 3;
+  bytes signature = 4;
+  bytes spv = 5;
+}
+message Tx {
+  string chain_id = 1;
+  uint64 ts = 2;
+  bytes txid = 3;
+  repeated TxIn ins = 4;
+  repeated TxOut outs = 5;
+  Auth auth = 6;
+  string remark = 7;
+}
+message BlockMeta {
+  bytes mark = 1;
+  bytes tee = 2;
+  bytes proof = 3;
+  bytes extra = 4;
+}
+message Block {
+  bytes header = 1;
+  repeated Tx txs = 2;
+  BlockMeta meta = 3;
+}

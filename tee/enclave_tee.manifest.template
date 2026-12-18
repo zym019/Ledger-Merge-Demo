@@ -1,0 +1,50 @@
+
+libos.entrypoint = "/usr/bin/python3.12"
+loader.log_level = "{{ log_level }}"
+loader.env.LD_LIBRARY_PATH = "/lib:/usr/lib/x86_64-linux-gnu"
+loader.env.PYTHONPATH = "{{ demo_root }}/chain"
+loader.env.DEMO_CONFIG = "{{ cfg_path }}"
+loader.env.DEMO_TEE_MEMBER = "{{ member }}"
+loader.env.PYTHONDONTWRITEBYTECODE = "1"
+loader.env.POC_PAGED_STATE = "{{ paged_state }}"
+loader.env.POC_PAGED_EXTERNAL = "{{ paged_external }}"
+loader.env.TEE_RUNTIME = "{{ tee_runtime }}"
+loader.env.POC_TEE_PROFILE = "{{ tee_profile|default('0') }}"
+loader.env.POC_HASH = "{{ hash_variant|default('blake3') }}"
+loader.insecure__use_cmdline_argv = true
+
+fs.mounts = [
+  { path = "/lib", uri = "file:{{ gramine.runtimedir() }}" },
+  { path = "/usr/bin/python3.12", uri = "file:/usr/bin/python3.12" },
+  { path = "/usr/lib/x86_64-linux-gnu", uri = "file:/usr/lib/x86_64-linux-gnu" },
+  { path = "/usr/lib/python3.12", uri = "file:/usr/lib/python3.12" },
+  { path = "{{ pydeps }}", uri = "file:{{ pydeps }}" },
+  { path = "{{ demo_root }}/tee", uri = "file:{{ demo_root }}/tee" },
+  { path = "{{ demo_root }}/chain", uri = "file:{{ demo_root }}/chain" },
+  { path = "{{ cfg_path }}", uri = "file:{{ cfg_path }}" },
+{% if paged_external == "1" %}
+  { path = "/pages", uri = "file:{{ pages_src }}" },
+{% endif %}
+  { type = "tmpfs", path = "/tmp" },
+]
+
+sgx.debug = true
+sgx.enclave_size = "{{ enclave_size }}"
+sgx.max_threads = {{ max_threads }}
+sgx.remote_attestation = "none"
+
+sgx.allowed_files = [
+{% if paged_external == "1" %}
+  "file:{{ pages_src }}/",
+{% endif %}
+]
+
+sgx.trusted_files = [
+  "file:/usr/bin/python3.12",
+  "file:/usr/lib/x86_64-linux-gnu/",
+  "file:/usr/lib/python3.12/",
+  "file:{{ pydeps }}/",
+  "file:{{ cfg_path }}",
+  "file:{{ demo_root }}/tee/",
+  "file:{{ demo_root }}/chain/",
+]

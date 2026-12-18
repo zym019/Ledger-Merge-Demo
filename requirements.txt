@@ -1,0 +1,36 @@
+# ── Dependency overview ──────────────────────────────────────────────────────
+# There are **3** third-party dependencies. All of them are hard imports (the stack will not
+# start without one), and all of them are pinned below, so a single
+# `pip install -r requirements.txt` installs everything:
+#   coincurve / blspy / blake3
+# Everything else is standard library (http.server / urllib / threading / secrets / hashlib /
+# json …), and the test scripts are pure stdlib too (no pytest / requests needed).
+#
+# Installation (Ubuntu 24.04 system Python is PEP 668 protected, so plain pip is refused):
+#   python3 -m pip install --break-system-packages -r requirements.txt
+# Or create a venv (then point run.sh at the venv interpreter:
+#   PYTHON=/path/to/venv/bin/python bash run.sh ...).
+# coincurve / blspy pull in their own transitive dependencies; pip resolves them (offline
+# installs must download those as well).
+#
+blake3==1.0.11         # BLAKE3 digest: the default POC_HASH=blake3 branch imports it directly (no stdlib fallback);
+                       #   only POC_HASH=sha256|sha3 avoids it entirely
+coincurve==21.0.0      # secp256k1 (libsecp256k1 bindings): accounts/authorizations/node/y header signatures
+blspy==2.0.3           # BLS12-381 Aug multisig (TEE member keys, signature aggregation, aggregate_verify)
+
+# ── System dependencies (apt, not pip) ───────────────────────────────────────
+#   python3.12               runtime; the enclave entrypoint is fixed to /usr/bin/python3.12
+#   gramine                  http mode only: apt install gramine (not needed for sim mode)
+#   curl iproute2 psmisc procps coreutils
+#                            run.sh / tee/*.sh use curl, ss, fuser, pgrep/pkill, setsid, stat, timeout
+#   cargo + rustc            only needed to rebuild the binary under zkp/; a prebuilt binary ships
+#                            with the repository
+
+# ── Non-pip components ───────────────────────────────────────────────────────
+#   zkp/                     current proof backend zk_binius (Rust, invoked as a CLI by the chain
+#                            processes).
+#   zkp/target/release/zk_binius
+#                            prebuilt executable, pinned by zkp/bin/zk_binius.<hash_variant>.pin (check.py C10 verifies
+#                            the binary against that fingerprint). There are no vk/pp parameter
+#                            files: the circuit is deterministically rebuilt from the binary +
+#                            parameters on each run.

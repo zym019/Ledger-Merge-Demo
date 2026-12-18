@@ -1,0 +1,36 @@
+[workspace]
+
+[package]
+name = "zk_binius"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+binius-frontend = { path = "../../binius64/crates/frontend" }
+binius-circuits = { path = "../../binius64/crates/circuits" }
+binius-core = { path = "../../binius64/crates/core" }
+binius-prover = { path = "../../binius64/crates/prover" }
+binius-verifier = { path = "../../binius64/crates/verifier" }
+binius-hash = { path = "../../binius64/crates/hash" }
+binius-hash-prover = { path = "../../binius64/crates/hash-prover" }
+binius-utils = { path = "../../binius64/crates/utils" }
+binius-m4-prover = { path = "../../binius64/crates/m4-prover" }
+binius-m4-verifier = { path = "../../binius64/crates/m4-verifier" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+blake3 = "1"
+sha3 = "0.12"
+
+[features]
+default = []
+width-384 = []
+width-512 = []
+hash-sha256 = []
+hash-sha3 = []
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false

@@ -1,0 +1,27 @@
+{
+  "_comment": "TEE multisig parameters (single entry point at the demo root). backend=http is the deployment mode: four independent enclaves; during keygen each enclave generates its own private key at random (no DKG, no seed; the host only sees ciphertext), and chain processes hold no keys. Member public keys are written back into each node's y.tee_bls_pubkeys (the registry); producing a block requires >= quorum = 2f+1 = 3 member signatures. backend=sim is the development mode: no gramine, the enclave runs inside the chain process, and the first start-up generates the same logical keys and persists them to sim_key.json (path given by sim_keyfile). Neither mode uses any seed; switch with DEMO_TEE_BACKEND.",
+  "threshold": {
+    "t": 3,
+    "n": 4
+  },
+  "members": [
+    "t1",
+    "t2",
+    "t3",
+    "t4"
+  ],
+  "backend": "http",
+  "endpoints": {
+    "t1": "http://127.0.0.1:9401",
+    "t2": "http://127.0.0.1:9402",
+    "t3": "http://127.0.0.1:9403",
+    "t4": "http://127.0.0.1:9404"
+  },
+  "sim_keyfile": "tee/data/sim_key.json",
+  "sim_pubkeys": {
+    "t1": "8319f2d7bfb1de7b1bb9cdd9ac8164c8a9b3ad4277fb0c763706a4d61d8fee4a6996c8ba9a9b7a535e1deece013b70f215047c1f469ae2b78e41a7d663cf99c20002e8ccc61e68c5f3f736aa9f1ad5e68b66164619a4be5470d66c78988a4770",
+    "t2": "88eb49f40d5359f1141d6f727a0b1efdfc0f058f2c1db26cb33fb081c56d38bce1c3b179e819a876cca91f9082be68041318d10d2dd586f7136dc0b3b70f831d0033f8a03707a5f0f1486008c43dbc8a7d2c1ec81af2560bd17dfced3052d054",
+    "t3": "8859d005c3c908de1c26dfe6ddb9a33a29076b25fac938b866c5416eb3d8112ba779056e72f7b2fd045b465ba29e840a099dff6842f864c9ac0579444f3d5685471b4262b4961b8e9ecf5f32933c308070c2bc3d388143ee1f075400b0e3a279",
+    "t4": "987fe6d34f7aff729490decce7d390de1a06d9d35778f8279a15ce864c06b6d9453fd3ab8374fa09f0d0c4626c656e560b10a093664b20bef99960dfbf15c39d3535d4801b886ee65fefb2f5d03d2d468c237247231f9524d048ef9e5470d3b5"
+  }
+}

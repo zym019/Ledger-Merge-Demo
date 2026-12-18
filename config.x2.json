@@ -1,0 +1,64 @@
+{
+  "_comment": "x2 node configuration (demo: TEE multisig + userId-based cross-chain, used by demo_crosschain). One config file per node; the account derivation salt lives in key_salt.json (0600, under data/<node>/, not in this file); private keys are never persisted (derived on demand from salt:node:account); y.pubkey is a public parameter. All paths (data_root/storage.root) are relative to the demo root (the directory can be renamed or moved as a whole).",
+  "node": {
+    "id": "x2",
+    "num": 2,
+    "host": "0.0.0.0",
+    "port": 8402,
+    "data_root": "data/x2",
+    "accounts": [
+      "alice",
+      "bob",
+      "carol",
+      "dave"
+    ],
+    "salt": "9cc85fba75f4226992076942fa90f5f8a4b24f17adcd1869c0ccd645c7658056"
+  },
+  "params": {
+    "block_interval_sec": 3,
+    "auth_expiry_height": 86400,
+    "zkp_backend": "binius64",
+    "tee_enabled": true,
+    "tee_backend": "http",
+    "proof_mode": "both",
+    "threshold": {
+      "t": 3,
+      "n": 4,
+      "members": [
+        "t1",
+        "t2",
+        "t3",
+        "t4"
+      ]
+    },
+    "xout_grind_max": 64
+  },
+  "storage": {
+    "root": "data",
+    "encoding": "hex"
+  },
+  "y": {
+    "id": "y",
+    "num": 4,
+    "host": "127.0.0.1",
+    "port": 8400,
+    "pubkey": "04ea4d2fd2d053e1224cedc616191881a6bfa755ac42275b8176a3a2af764b8fec728493d3ebd8da043f8f7a7202f0ef90dfac23f8ae6df185053707a5b03b2b98",
+    "tee_bls_pubkeys": {
+      "t1": "adbacf8f32c6b88c503689d743b9c9c650e06c80629773a68ef582be0833b877afa60b7274de4fc6e7f636858768f53006febc1e2637293f71fca3aace177add979754d18a7b434466a2a2e4f563a1e229899189f2db99984271614df48f2f59",
+      "t2": "8c4c7f9a45356ee6fb0983e79376a54cac6a7aad9e9ed5b5b4551739db0c38f1eac6bbdec14ef7167edfe42fec3eb2b50e224c470e1d71b9276ed9b411cf0bc98dd546e14308915cd38ec5d4c365b91c4612afa6ac06531ead8d8394513ab6ec",
+      "t3": "a5553bf2a0e13c66245cc0bb352d495393aab0d7dfc9e87255c605c4a7513b8b356a9eae715bce6d8449c6bc568259e0164b612033324398acecac7428a16919afbbd295b1a2a509a51e827be44c14d3434f18634feffba5dc3be4dffea7c278",
+      "t4": "b81337e46f728d7ec4af07337c738ad6dfb6b1f5c87bed3c5e584f96982e5706352e661a6f3fbab242e446fe5c5eb2a208dde89d191d25e9dc2909a18bf0d44688e616b807384a3c78d805ef7a24b4736473d7fe9f8adcff5439de1f66aa89e1"
+    }
+  },
+  "peers": {
+    "x1": 1,
+    "x2": 2,
+    "x3": 3,
+    "y": 4
+  },
+  "peer_urls": {
+    "x1": "http://127.0.0.1:8401",
+    "x3": "http://127.0.0.1:8403"
+  },
+  "genesis_bal_commit": "c2046b67c36e29de988f5407fe92b4475d67c4b744bc11730e2eb2f5b9488fbb"
+}

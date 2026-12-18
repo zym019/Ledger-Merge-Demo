@@ -1,0 +1,242 @@
+diff --git a/go.mod b/go.mod
+index b5d4a54..b93a800 100644
+--- a/go.mod
++++ b/go.mod
+@@ -130,3 +130,5 @@ require (
+ 	gopkg.in/yaml.v3 v3.0.1 // indirect
+ 	rsc.io/tmplfunc v0.0.3 // indirect
+ )
++
++replace github.com/hyperledger/fabric-protos-go => /opt/fabric-verify/protos-patched
+diff --git a/protoutil/blockutils.go b/protoutil/blockutils.go
+index 4e07672..08efd56 100644
+--- a/protoutil/blockutils.go
++++ b/protoutil/blockutils.go
+@@ -9,10 +9,9 @@ package protoutil
+ import (
+ 	"bytes"
+ 	"crypto/sha256"
+-	"encoding/asn1"
+ 	"encoding/base64"
++	"encoding/binary"
+ 	"fmt"
+-	"math/big"
+ 
+ 	"github.com/golang/protobuf/proto"
+ 	cb "github.com/hyperledger/fabric-protos-go/common"
+@@ -37,26 +36,53 @@ func NewBlock(seqNum uint64, previousHash []byte) *cb.Block {
+ 	return block
+ }
+ 
+-type asn1Header struct {
+-	Number       *big.Int
+-	PreviousHash []byte
+-	DataHash     []byte
++// ---- POC extension: 160B fixed-size block header (5 slots x 32B) + sparse Merkle ----
++//
++// Layout (all raw bytes, no byte reversal; same spec as chain layer / Python / circuit side):
++//
++//	slot0 [0:32]  chain_id      UTF-8 right-aligned, left-padded with 0x00 (<=32B)
++//	slot1 [32:64] number        first 24B zero, last 8B u64 big-endian
++//	slot2 [64:96] previous_hash 32B as-is (genesis nil => 32 zeros)
++//	slot3 [96:128] data_hash     32B as-is (= this block's Merkle root)
++//	slot4 [128:160] timestamp    first 24B zero, last 8B u64 big-endian
++//
++// Why not ASN.1: fixed-width fields give position-as-boundary => injective encoding, no length prefix,
++// and Python / Rust sides need not each implement a DER encoding.
++const (
++	headerSlotLen = 32
++	headerLen     = 5 * headerSlotLen
++	// merkleDepth matches chain-layer TXDEPTH: at most 2^16 txs per block.
++	merkleDepth = 16
++)
++
++func putU64Slot(dst []byte, v uint64) {
++	binary.BigEndian.PutUint64(dst[headerSlotLen-8:headerSlotLen], v)
+ }
+ 
+-func BlockHeaderBytes(b *cb.BlockHeader) []byte {
+-	asn1Header := asn1Header{
+-		PreviousHash: b.PreviousHash,
+-		DataHash:     b.DataHash,
+-		Number:       new(big.Int).SetUint64(b.Number),
++func copy32Slot(dst []byte, src []byte, what string) {
++	if len(src) == 0 {
++		return // dst is already 32 zeros (genesis PreviousHash is nil)
+ 	}
+-	result, err := asn1.Marshal(asn1Header)
+-	if err != nil {
+-		// Errors should only arise for types which cannot be encoded, since the
+-		// BlockHeader type is known a-priori to contain only encodable types, an
+-		// error here is fatal and should not be propagated
+-		panic(err)
++	if len(src) != headerSlotLen {
++		panic(fmt.Sprintf("%s must be %d bytes, got %d (refusing to truncate silently)",
++			what, headerSlotLen, len(src)))
+ 	}
+-	return result
++	copy(dst, src)
++}
++
++// BlockHeaderBytes returns the 160-byte block header preimage.
++func BlockHeaderBytes(b *cb.BlockHeader) []byte {
++	cid := []byte(b.ChainId)
++	if len(cid) > headerSlotLen {
++		panic(fmt.Sprintf("chain_id exceeds %d bytes (the circuit only takes word0): %d bytes %q", headerSlotLen, len(cid)))
++	}
++	buf := make([]byte, headerLen)
++	copy(buf[headerSlotLen-len(cid):headerSlotLen], cid) // right-aligned
++	putU64Slot(buf[32:64], b.Number)
++	copy32Slot(buf[64:96], b.PreviousHash, "previous_hash")
++	copy32Slot(buf[96:128], b.DataHash, "data_hash")
++	putU64Slot(buf[128:160], uint64(b.Timestamp))
++	return buf
+ }
+ 
+ func BlockHeaderHash(b *cb.BlockHeader) []byte {
+@@ -64,9 +90,56 @@ func BlockHeaderHash(b *cb.BlockHeader) []byte {
+ 	return sum[:]
+ }
+ 
++func merkleNode(l, r [headerSlotLen]byte) [headerSlotLen]byte {
++	var buf [2 * headerSlotLen]byte
++	copy(buf[:headerSlotLen], l[:])
++	copy(buf[headerSlotLen:], r[:])
++	return sha256.Sum256(buf[:])
++}
++
++// merkleRoot computes the sparse Merkle root (depth merkleDepth, empty leaf = 32 zeros).
++func merkleRoot(leaves [][headerSlotLen]byte) []byte {
++	if len(leaves) > (1 << merkleDepth) {
++		panic(fmt.Sprintf("tx count %d exceeds the tree capacity 2^%d", len(leaves), merkleDepth))
++	}
++	var zero [merkleDepth + 1][headerSlotLen]byte
++	for k := 1; k <= merkleDepth; k++ {
++		zero[k] = merkleNode(zero[k-1], zero[k-1])
++	}
++	at := make(map[int][headerSlotLen]byte, len(leaves))
++	for i, l := range leaves {
++		at[i] = l
++	}
++	var build func(level, idx int) [headerSlotLen]byte
++	build = func(level, idx int) [headerSlotLen]byte {
++		if level == 0 {
++			if v, ok := at[idx]; ok {
++				return v
++			}
++			return [headerSlotLen]byte{}
++		}
++		l := build(level-1, idx<<1)
++		r := build(level-1, idx<<1|1)
++		if l == zero[level-1] && r == zero[level-1] {
++			return zero[level]
++		}
++		return merkleNode(l, r)
++	}
++	root := build(merkleDepth, 0)
++	return root[:]
++}
++
++// BlockDataHash returns this block's Merkle root: leaf = sha256(each envelope).
++//
++// Why leaf = H(envelope) not txid: Fabric's Data unit is a **serialized envelope**,
++// variable-length; the orderer should not parse business fields to compute the root; H(envelope) is fixed 32B,
++// and stronger than txid (an identifier) -- it commits to the **content**.
+ func BlockDataHash(b *cb.BlockData) []byte {
+-	sum := sha256.Sum256(bytes.Join(b.Data, nil))
+-	return sum[:]
++	leaves := make([][headerSlotLen]byte, len(b.Data))
++	for i, d := range b.Data {
++		leaves[i] = sha256.Sum256(d)
++	}
++	return merkleRoot(leaves)
+ }
+ 
+ // GetChannelIDFromBlockBytes returns channel ID given byte array which represents
+diff --git a/protoutil/blockutils_test.go b/protoutil/blockutils_test.go
+index 5c9356d..9ef0c19 100644
+--- a/protoutil/blockutils_test.go
++++ b/protoutil/blockutils_test.go
+@@ -7,8 +7,8 @@ SPDX-License-Identifier: Apache-2.0
+ package protoutil_test
+ 
+ import (
+-	"crypto/sha256"
+-	"encoding/asn1"
++	"bytes"
++	"encoding/hex"
+ 	"math"
+ 	"testing"
+ 
+@@ -30,43 +30,44 @@ func TestNewBlock(t *testing.T) {
+ 	data := &cb.BlockData{
+ 		Data: [][]byte{{0, 1, 2}},
+ 	}
+-	block = protoutil.NewBlock(uint64(0), []byte("datahash"))
+-	require.Equal(t, []byte("datahash"), block.Header.PreviousHash, "Incorrect previous hash")
++	// POC: header changed to 160B fixed binary (5x32B) => previous_hash must be 32B.
++	prev := bytes.Repeat([]byte{0xab}, 32)
++	block = protoutil.NewBlock(uint64(0), prev)
++	require.Equal(t, prev, block.Header.PreviousHash, "Incorrect previous hash")
+ 	require.NotNil(t, block.GetData())
+ 	require.NotNil(t, block.GetMetadata())
+ 	block.GetHeader().DataHash = protoutil.BlockDataHash(data)
+ 
+-	asn1Bytes, err := asn1.Marshal(struct {
+-		Number       int64
+-		PreviousHash []byte
+-		DataHash     []byte
+-	}{
+-		Number:       0,
+-		DataHash:     protoutil.BlockDataHash(data),
+-		PreviousHash: []byte("datahash"),
+-	})
+-	headerHash := sha256.Sum256(asn1Bytes)
+-	require.NoError(t, err)
+-	require.Equal(t, asn1Bytes, protoutil.BlockHeaderBytes(block.Header), "Incorrect marshaled blockheader bytes")
+-	require.Equal(t, headerHash[:], protoutil.BlockHeaderHash(block.Header), "Incorrect blockheader hash")
++	// The two values below are **cross-language canonical values** (same number from Python / Rust / chain layer), not self-attested:
++	//   data_hash = MerkleRoot( sha256(0x00 0x01 0x02) ) @ depth 16
++	//   header    = H(160B), slot0 chain_id empty => 32 zeros
++	require.Equal(t, "f0d5223da6b93544b5b67715c4a56d2af502ecaae35a733b1aead6fbd3685f00",
++		hex.EncodeToString(block.Header.DataHash), "Incorrect data hash (merkle root)")
++	require.Equal(t, "97c0087313a3f01c52382902573d9cc066b4b23a5786cdbc0158546bb6a646f1",
++		hex.EncodeToString(protoutil.BlockHeaderHash(block.Header)), "Incorrect blockheader hash")
++	require.Len(t, protoutil.BlockHeaderBytes(block.Header), 160, "the block header preimage must be 160B")
+ }
+ 
+ func TestGoodBlockHeaderBytes(t *testing.T) {
+-	goodBlockHeader := &cb.BlockHeader{
+-		Number:       1,
+-		PreviousHash: []byte("foo"),
+-		DataHash:     []byte("bar"),
+-	}
++	// POC: 160B fixed-width; 32B fields are either 32B or empty (genesis nil => 32 zeros),
++	// any other length panics -- no silent truncation/padding.
++	prev := bytes.Repeat([]byte{0xab}, 32)
++	dh := bytes.Repeat([]byte{0xcd}, 32)
+ 
+-	_ = protoutil.BlockHeaderBytes(goodBlockHeader) // Should not panic
++	goodBlockHeader := &cb.BlockHeader{Number: 1, PreviousHash: prev, DataHash: dh}
++	require.Len(t, protoutil.BlockHeaderBytes(goodBlockHeader), 160)
++	require.Len(t, protoutil.BlockHeaderHash(goodBlockHeader), 32)
+ 
+-	goodBlockHeaderMaxNumber := &cb.BlockHeader{
+-		Number:       math.MaxUint64,
+-		PreviousHash: []byte("foo"),
+-		DataHash:     []byte("bar"),
+-	}
++	goodBlockHeaderMaxNumber := &cb.BlockHeader{Number: math.MaxUint64, PreviousHash: prev, DataHash: dh}
++	require.Len(t, protoutil.BlockHeaderBytes(goodBlockHeaderMaxNumber), 160)
++
++	// Genesis block: PreviousHash is nil, must not panic
++	require.Len(t, protoutil.BlockHeaderBytes(&cb.BlockHeader{Number: 0}), 160)
+ 
+-	_ = protoutil.BlockHeaderBytes(goodBlockHeaderMaxNumber) // Should not panic
++	// Non-32B must be rejected
++	require.Panics(t, func() {
++		protoutil.BlockHeaderBytes(&cb.BlockHeader{PreviousHash: []byte("foo")})
++	})
+ }
+ 
+ func TestGetChannelIDFromBlockBytes(t *testing.T) {

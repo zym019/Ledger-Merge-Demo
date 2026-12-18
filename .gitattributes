@@ -1,0 +1,22 @@
+# Normalize all text files to LF in the repository and in working trees.
+# Prevents CRLF from creeping in on Windows (core.autocrlf) or via tar/scp copies,
+# which otherwise breaks shell scripts on Linux and makes pin.py's src_digest
+# depend on the checkout platform.
+* text=auto eol=lf
+
+# Binary artifacts: never apply line-ending conversion.
+fabric/bin/* binary
+*.bin binary
+*.a binary
+*.rlib binary
+*.rmeta binary
+zkp/target/** binary
+# ELF executables have no extension; .pin files stay LF text.
+zkp/bin/zk_binius.blake3 binary
+zkp/bin/zk_binius.sha256 binary
+zkp/bin/zk_binius.sha3 binary
+zkp/bin/zk_binius.sha3-384 binary
+zkp/bin/zk_binius.sha3-512 binary
+*.png binary
+*.jpg binary
+*.pdf binary

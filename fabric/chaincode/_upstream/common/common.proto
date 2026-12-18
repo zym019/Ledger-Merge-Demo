@@ -1,0 +1,93 @@
+syntax = "proto3";
+option go_package = "github.com/hyperledger/fabric-protos-go/common";
+option java_package = "org.hyperledger.fabric.protos.common";
+package common;
+import "google/protobuf/timestamp.proto";
+enum Status {
+    UNKNOWN = 0;
+    SUCCESS = 200;
+    BAD_REQUEST = 400;
+    FORBIDDEN = 403;
+    NOT_FOUND = 404;
+    REQUEST_ENTITY_TOO_LARGE = 413;
+    INTERNAL_SERVER_ERROR = 500;
+    NOT_IMPLEMENTED = 501;
+    SERVICE_UNAVAILABLE = 503;
+}
+enum HeaderType {
+    reserved 7, 8, 9;
+    reserved "PEER_RESOURCE_UPDATE", "PEER_ADMIN_OPERATION", "TOKEN_TRANSACTION";
+    MESSAGE = 0;
+    CONFIG = 1;
+    CONFIG_UPDATE = 2;
+    ENDORSER_TRANSACTION = 3;
+    ORDERER_TRANSACTION = 4;
+    DELIVER_SEEK_INFO = 5;
+    CHAINCODE_PACKAGE = 6;
+}
+enum BlockMetadataIndex {
+    SIGNATURES = 0;
+    LAST_CONFIG = 1 [deprecated=true];
+    TRANSACTIONS_FILTER = 2;
+    ORDERER = 3 [deprecated=true];
+    COMMIT_HASH = 4;
+}
+message LastConfig {
+    uint64 index  = 1;
+}
+message Metadata {
+    bytes value = 1;
+    repeated MetadataSignature signatures = 2;
+}
+message MetadataSignature {
+    bytes signature_header = 1;
+    bytes signature = 2;
+}
+message Header {
+    bytes channel_header = 1;
+    bytes signature_header = 2;
+}
+message ChannelHeader {
+    int32 type = 1;
+    int32 version = 2;
+    google.protobuf.Timestamp timestamp = 3;
+    string channel_id = 4;
+    string tx_id = 5;
+    uint64 epoch = 6;
+    bytes extension = 7;
+    bytes tls_cert_hash = 8;
+}
+message SignatureHeader {
+    bytes creator = 1;
+    bytes nonce = 2;
+}
+message Payload {
+    Header header = 1;
+    bytes data = 2;
+}
+message Envelope {
+    bytes payload = 1;
+    bytes signature = 2;
+}
+message Block {
+    BlockHeader header = 1;
+    BlockData data = 2;
+    BlockMetadata metadata = 3;
+}
+message BlockHeader {
+    uint64 number = 1;
+    bytes previous_hash = 2;
+    bytes data_hash = 3;
+    string chain_id = 4;
+    int64 timestamp = 5;
+}
+message BlockData {
+    repeated bytes data = 1;
+}
+message BlockMetadata {
+    repeated bytes metadata = 1;
+}
+message OrdererBlockMetadata {
+    LastConfig last_config = 1;
+    bytes consenter_metadata = 2;
+}

@@ -1,0 +1,4 @@
+{
+  "_comment": "ZK: hash selects the application-layer hash at RUNTIME: blake3(default)/sha256/sha3 = 256-bit(32B), sha3-384 = 384-bit(48B), sha3-512 = 512-bit(64B, higher quantum margin). The binary path is derived automatically as zkp/bin/zk_binius.<hash> (no 'bin' field needed). Switch with: bash run.sh reset && bash run.sh start zk --hash <hash> (writes this field back). Five prebuilt binaries ship in zkp/bin/, one per hash/width; run.sh exports POC_HASH/POC_ZK_BIN to all processes. NO code edit / recompile.",
+  "hash": "blake3"
+}

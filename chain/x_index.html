@@ -1,0 +1,527 @@
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8"><title>x chain node</title>
+<style>
+ body{font:14px/1.6 system-ui;margin:0;background:#f6f7f9;color:#222;padding:24px}
+ h1{font-size:20px;margin:0 0 4px} .sub{color:#666;margin-bottom:16px}
+ .card{background:#fff;border:1px solid #e3e5e8;border-radius:8px;padding:16px;margin-bottom:16px}
+ h2{font-size:15px;margin:0 0 10px}
+ input,select,button,textarea{font:13px system-ui;padding:6px 8px;border:1px solid #ccd0d5;border-radius:5px;margin:3px}
+ button{background:#2563eb;color:#fff;border:none;cursor:pointer}
+ button.sec{background:#475569}
+ table{border-collapse:collapse;width:100%;font-size:12px}
+ td,th{border-bottom:1px solid #eee;padding:5px 6px;text-align:left;word-break:break-all}
+ pre{background:#0f172a;color:#e2e8f0;padding:10px;border-radius:6px;font-size:11px;max-height:280px;overflow:auto}
+ .row{display:flex;gap:18px;flex-wrap:wrap}
+ .col{flex:1;min-width:340px}
+ .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:14px}
+ .grid .card{margin-bottom:0}
+ .tag{background:#eef2ff;color:#3730a3;padding:1px 6px;border-radius:4px;font-size:11px}
+ .hint{font-size:11px;color:#666;margin:6px 0 0;line-height:1.5}
+ .line{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:5px 0}
+ .line label{min-width:76px;display:inline-block;color:#555;font-size:12px}
+ .mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}
+ .pitem{border:1px solid #e3e5e8;border-radius:6px;padding:10px;margin:8px 0;background:#fafbfc}
+ .pitem pre{max-height:150px;margin:6px 0 0}
+ .ok{color:#15803d} .warn{color:#b45309}
+</style>
+<h1 id="title">x chain node</h1>
+<div class="sub" id="sub">loading…</div>
+
+<div class="card">
+  <h2>Actions</h2>
+  <button class="sec" onclick="sync()">Sync cross-chain inputs from y</button>
+  <button class="sec" onclick="reg()">Register this chain with y</button>
+  <button class="sec" onclick="refresh()">Refresh</button>
+  <span class="hint">Status auto-refreshes every 4s; the pending plan below is never overwritten.</span>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h2>① Transfer <span class="tag">POST /transfer</span></h2>
+    <div class="line"><label>Payer account</label><select id="tFrom"></select></div>
+    <div class="line"><label>Payee</label><input id="tTo" size="24" placeholder="bob / userId / 65B pubkey hex"></div>
+    <div class="line"><label>Amount</label><input id="tAmt" value="100" size="8"></div>
+    <div class="line"><label>Remark</label><input id="tRemark" value="ui-transfer" size="16"></div>
+    <div><button onclick="doTransfer()">Submit transfer</button></div>
+    <div class="hint">Accounts held by the node are co-signed by X; 1in/2out with change is built automatically, no manual UTXO picking.</div>
+  </div>
+
+  <div class="card">
+    <h2>② Cross-chain output (CCO) <span class="tag">POST /cco · two stages</span></h2>
+    <div class="line"><label>Export account</label><select id="cFrom"></select></div>
+    <div class="line"><label>Amount</label><input id="cAmt" value="200" size="8"></div>
+    <div class="line"><label>Target chain dst</label><input id="cDst" value="x2" size="5"></div>
+    <div class="line"><label>Payee address</label><input id="cTo" size="24" placeholder="optional = your same-name account on the target chain"></div>
+    <div><button onclick="doCco()">Build plan / submit</button></div>
+    <div class="hint">Partial exports are paired as "signature-free split 1→2 + CCO" in the <b>same block</b>; full exports are a single transaction. Custodial accounts enter the pool at stage 1; self-held pubkey addresses return a pending plan and <b>only the CCO needs a signature</b>.</div>
+  </div>
+
+  <div class="card">
+    <h2>③ Pay one or many addresses <span class="tag">POST /transfer/batch</span></h2>
+    <div class="line"><label>Payer account</label><select id="gFrom"></select></div>
+    <div id="gRows"></div>
+    <div>
+      <button class="sec" onclick="addRow()">+ Add payee</button>
+      <button onclick="doChain()">Submit batch</button>
+    </div>
+    <div class="hint">One request to <b>/transfer/batch</b>: the server builds N transactions in order under one lock (the i-th spends the change output of the (i-1)-th), each merging into the payee existing UTXO (<span class="mono">in[1]</span> bare input), so one address always holds exactly one.<br><b>batch atomicity</b>: either all N are admitted or none, never a partial batch; they may land in the same or different blocks. Click "+ Add payee" to add a row and × to delete one.</div>
+  </div>
+</div>
+
+<div class="card" id="planCard" style="display:none">
+  <h2>Pending plan <span id="planKind" class="tag"></span></h2>
+  <div id="planMeta" class="hint"></div>
+  <div id="planItems"></div>
+  <div class="line">
+    <button onclick="submitPlan()">Submit signature (stage 2)</button>
+    <button class="sec" onclick="clearPlan()">Discard plan</button>
+  </div>
+  <pre id="planRaw"></pre>
+  <div class="hint">This page <b>holds no keys and pulls in no signing library</b>: use an external tool to produce, for each <span class="mono">payload = txid‖H(remark)</span> a secp256k1 whole-transaction signature and paste the 64B signature hex into the matching input. The signature binds the txid, so any edit is rejected on-chain. <code>split</code> is signature-free; submit it with the bundle.</div>
+</div>
+
+<div class="card">
+  <h2>④ Issue / burn <span class="tag">POST /submit</span></h2>
+  <div class="hint">This entry does <b>only mint and burn</b>, both requiring a y authorization. Use ① for everyday transfers, ② for cross-chain output and ③ for multi-payee transfers — they already encapsulate transaction shape and change handling.</div>
+  <div class="row">
+    <div class="col">
+      <div>
+        Signer <select id="signer"></select>
+        Action
+        <select id="mode">
+          <option value="mint">Issue (mint · no inputs)</option>
+          <option value="burn">Burn (burn · whole UTXO)</option>
+        </select>
+      </div>
+      <div id="inPick"></div>
+      <div>Amount <input id="amount" value="100" size="8">(for burn it must equal one UTXO amount)</div>
+      <div id="toWrap">
+        <div>Issue to · quick account pick <select id="to" onchange="onToPick()"></select></div>
+        <div>or a custom recipient (pubkey hex or userId text)
+          <input id="toText" size="42" placeholder="65B pubkey hex, or a handle up to 31 chars such as bob">
+          <span style="font-size:11px;color:#666">
+            [Shape
+            <label><input type="radio" name="toType" value="auto" checked>auto (decided on chain)</label>
+            <label><input type="radio" name="toType" value="pub">pubkey</label>
+            <label><input type="radio" name="toType" value="user">handle</label>]
+          </span>
+        </div>
+      </div>
+      <div><button onclick="submitTx()">Submit to mempool</button></div>
+      <pre id="txout"></pre>
+    </div>
+    <div class="col">
+      <h2 style="margin-top:0">Current UTXOs <span class="hint">GET /state</span></h2>
+      <table id="utxos"><tbody></tbody></table>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>⑤ Simulate an offline transaction (ticket v2) <span class="tag">B issues → A verifies → A signs → on-chain → replay check</span></h2>
+  <div class="line">
+    <label>Payer A</label><select id="oFrom"></select>
+    <label>Payee B</label><input id="oTo" size="10" value="bob">
+    <label>Amount</label><input id="oAmt" size="7" value="100">
+    <label>Remark</label><input id="oRemark" size="10" value="order-1">
+  </div>
+  <div class="line">
+    <button class="sec" onclick="offAccounts()">0 Offline accounts</button>
+    <button class="sec" onclick="offQuote()">① B issues /quote</button>
+    <button class="sec" onclick="offVerify()">② A verifies first</button>
+    <button class="sec" onclick="offSign()">③ A signs the ticket</button>
+    <button class="sec" onclick="offMined()">④ Block &amp; balance</button>
+    <button class="sec" onclick="offReplay()">⑤ Replay test</button>
+  </div>
+  <div class="line">
+    <button onclick="offAll()">Run the whole demo</button>
+    <button class="sec" onclick="offIssue()">Issue key /offline/issue</button>
+    <button class="sec" onclick="offReclaim()">Sweep expired</button>
+    <button class="sec" onclick="offClear()">Clear log</button>
+  </div>
+  <div class="hint">
+    ① <b>B issues a number</b> <span class="mono">/quote</span> handing out the ticket number + sigma_B (the node signs for B in the demo; in production B wallet signs);
+    ② <b>A verifies before signing</b> <span class="mono">/quote/verify</span> verifies sigma_B with the locally <b>pinned P_pub</b> — without a pin it returns, by design,
+    <span class="mono">TRUST_ANCHOR_MISSING</span>and never falls back to the node own key; the demo may skip this, production must pin it with <span class="mono">trust_pin.py</span> from the issuing document;
+    ③ <span class="mono">/transfer {offline:true}</span> has the node sign sigma_A for A and <b>admit it directly</b>, returning the hand-over-able <span class="mono">decls</span> ticket body;
+    ⑤ resubmitting the same decls yields <span class="mono">DECL_REPLAY</span>.
+    The payer needs a balance first (mint with ④; "Run the whole demo" prepares it automatically).
+  </div>
+  <pre id="offLog"></pre>
+</div>
+
+<div class="card"><h2>Account balances (online / offline) <span class="tag">GET /accounts + /offline/accounts</span></h2><table id="accts"><tbody></tbody></table></div>
+<div class="card"><h2>Local storage</h2><pre id="store">-</pre></div>
+<div class="card"><h2>Blocks</h2><table id="blocks"><tbody></tbody></table></div>
+<div class="card"><h2>Last response</h2><pre id="raw">-</pre></div>
+
+<script>
+const PEERS = ["x1","x2","x3"];
+let S = null, PICK = [], PLAN = null;
+const $ = id => document.getElementById(id);
+const short = (h,n=10) => h ? String(h).slice(0,n) : '-';
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g,
+  c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+async function api(path, body){
+  const opt = body === undefined ? {} : {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify(body)};
+  const r = await fetch(path, opt);
+  let j;
+  try { j = await r.json(); } catch(e) { j = {error:'non-JSON response', status:r.status}; }
+  if(!j) j = {};
+  if(!r.ok && !j.error) j.error = j.code || ('HTTP ' + r.status);
+  return j;
+}
+function log(o){ $('raw').textContent = JSON.stringify(o,null,1); }
+function out(o){ $('txout').textContent = JSON.stringify(o,null,1); }
+function fail(o){ if(o && (o.error || o.ok === false)){ alert(o.error || o.code || 'request rejected'); return true; } return false; }
+
+function fillSelect(id, opts){
+  const el = $(id); if(!el) return;
+  const cur = el.value;
+  const html = opts.map(k => '<option value="'+esc(k)+'">'+esc(k.length>24?short(k,22)+'…':k)+'</option>').join('');
+  if(el.innerHTML !== html) el.innerHTML = html;
+  if(cur && opts.indexOf(cur) >= 0) el.value = cur;
+}
+
+async function refresh(){
+  const st = await api('/state');
+  if(!st || st.error || !st.chain_id){ $('sub').textContent = 'node unreachable: ' + (st && st.error); return; }
+  S = st;
+  $('title').textContent = 'x chain node ' + st.chain_id;
+  $('sub').innerHTML = 'height ' + st.height + ' · UTXO ' + st.utxo_count +
+    ' · mempool ' + st.mempool + ' · total supply ' + st.total_supply +
+    ' · submitted to y at height ' + st.submitted_height + ' · y=' + esc(st.y_url);
+  $('store').textContent = 'Local storage (separate directory): ' + st.storage.root + '\n' +
+    '  header/h<height>.json     stored ' + st.storage.headers + ' block headers (with proof copies)\n' +
+    '  data/tx<height>_<index>.json stored ' + st.storage.txs + ' transactions\n' +
+    '  in-memory index txid -> (height, index): ' + st.txid_index + ' entries\n' +
+    '  y public key (public; verifies issue/burn): ' + st.y_pubkey;
+
+  const A = await api('/accounts');
+  const rows = (A && A.accounts) || [];
+  const managed = Object.keys(st.accounts || {});
+  const opts = [];
+  managed.concat(rows.map(a => a.account)).forEach(k => { if(opts.indexOf(k) < 0) opts.push(k); });
+  ['signer','tFrom','cFrom','gFrom','oFrom'].forEach(id => fillSelect(id, opts));
+  const toSel = $('to');
+  if(toSel){
+    const _th = managed.map(k =>
+      '<option value="'+esc((st.accounts[k]||{}).pub||k)+'">'+esc(k)+'</option>').join('');
+    if(toSel.innerHTML !== _th) toSel.innerHTML = _th;
+  }
+  if(!$('cDst').value) $('cDst').value = PEERS.find(p => p !== st.chain_id) || 'x2';
+
+  const OF = await api('/offline/accounts');
+  const ofRows = (OF && OF.accounts) || [], ofPending = (OF && OF.pending_issue) || [];
+  let _ah = '<tr><th>account</th><th>kind</th><th>form / key_id</th><th>balance</th><th>UTXOs</th><th>status</th></tr>';
+  _ah += rows.map(a =>
+    '<tr><td class="mono" title="'+esc(a.account)+'">'+esc(short(a.account,22))+'</td>' +
+    '<td><span class="tag">online</span></td>' +
+    '<td>'+esc(a.kind)+'</td><td>'+esc(a.balance)+'</td><td>'+esc(a.utxo_count)+'</td>' +
+    '<td>'+(a.single?'<span class="ok">single ✓</span>':'<span class="warn">—</span>')+'</td></tr>').join('');
+  _ah += ofRows.map(a =>
+    '<tr><td class="mono" title="'+esc(a.account)+'">'+esc(short(a.account,22))+'</td>' +
+    '<td><span class="tag">offline · current</span></td>' +
+    '<td class="mono" title="'+esc(a.key_id)+'">'+esc(short(a.key_id,18))+'</td>' +
+    '<td>'+esc(a.balance)+'</td><td>—</td>' +
+    '<td>'+(a.frozen?'<span class="warn">signing stopped</span>':'can sign')+'</td></tr>').join('');
+  _ah += ofPending.map(a =>
+    '<tr><td class="mono" title="'+esc(a.account)+'">'+esc(short(a.account,22))+'</td>' +
+    '<td><span class="tag">offline · pending</span></td>' +
+    '<td class="mono" title="'+esc(a.key_id||'')+'">'+esc(short(a.key_id||'—',18))+'</td>' +
+    '<td>—</td><td>—</td><td>must be added to config and restarted</td></tr>').join('');
+  $('accts').innerHTML = _ah;
+
+  PICK = st.utxos || [];
+  $('utxos').innerHTML = '<tr><th>txid</th><th>i</th><th>Amount</th><th>owner addr</th><th>src</th><th>dst</th></tr>' +
+    PICK.map(u => '<tr><td class="mono" title="'+esc(u.txid)+'">'+esc(short(u.txid,14))+'</td>' +
+      '<td>'+esc(u.index)+'</td><td>'+esc(u.amount)+'</td>' +
+      '<td class="mono" title="'+esc(u.addr)+'">'+esc(short(u.addr,16))+'</td>' +
+      '<td><span class="tag">'+esc(u.chain_id)+'</span></td><td>'+esc(u.dst)+'</td></tr>').join('');
+
+  $('blocks').innerHTML = '<tr><th>height</th><th>hash</th><th>prev</th><th>tx remark</th><th>txids</th></tr>' +
+    (st.blocks || []).map(b => '<tr><td>'+esc(b.height)+'</td>' +
+      '<td class="mono" title="'+esc(b.hash)+'">'+esc(short(b.hash,14))+'</td>' +
+      '<td class="mono">'+esc(short(b.prev,10))+'</td>' +
+      '<td>'+(b.remarks||[]).map(x => '<span class="tag">'+esc(x)+'</span>').join(' ')+'</td>' +
+      '<td>'+((b.txs||[]).length)+'</td></tr>').join('');
+  renderInPick();
+}
+
+// ---------------------------------------------------------------- (1) Transfer
+async function doTransfer(){
+  const to = $('tTo').value.trim();
+  if(!to){ alert('Please fill in a payee'); return; }
+  const r = await api('/transfer', {from:$('tFrom').value, addr:to,
+    amount:+$('tAmt').value, remark:$('tRemark').value || 'ui-transfer'});
+  log(r); if(fail(r)) return;
+  refresh();
+}
+
+// ---------------------------------------------------------------- (2) CCO two-phase
+async function doCco(){
+  const body = {account:$('cFrom').value, amount:+$('cAmt').value,
+                dst:$('cDst').value.trim()};
+  const to = $('cTo').value.trim(); if(to) body.to = to;
+  const r = await api('/cco', body);
+  log(r); if(fail(r)) return;
+  if(r.cco && typeof r.cco === 'object' && r.cco.payload){
+    const items = [];
+    if(r.split && typeof r.split === 'object')
+      items.push({label:'split · signature-free 1→2', tx:r.split.tx,
+                  payload:null, unsigned:true});
+    items.push({label:'cco · export from this chain (the only one needing a signature)', tx:r.cco.tx,
+                payload:r.cco.payload, unsigned:false});
+    PLAN = {kind:'cco', id:r.pair_id,
+      meta:'export ' + esc(r.amount) + ' → ' + esc(r.dst) +
+           (r.change != null ? ' · local change ' + esc(r.change) : '') +
+           (r.mode === 'single' ? ' · single full export' : ' · split + export (two transactions)'),
+      items:items, raw:r};
+    renderPlan();
+  } else {
+    clearPlan(); refresh();
+  }
+}
+
+// ---------------------------------------------------------------- (3) multi-payee batch /transfer/batch
+function addRow(addr, amt){
+  const d = document.createElement('div');
+  d.className = 'line';
+  d.innerHTML = '<label>Payee</label><input class="gAddr" size="14" placeholder="bob" value="'+esc(addr||'')+'">' +
+                '<label>Amount</label><input class="gAmt" size="7" value="'+esc(amt==null?'':amt)+'">' +
+                '<button class="sec" onclick="this.parentNode.remove()">×</button>';
+  $('gRows').appendChild(d);
+}
+function chainRows(){
+  return Array.from($('gRows').querySelectorAll('.line')).map(d => ({
+    addr: d.querySelector('.gAddr').value.trim(),
+    amount: +d.querySelector('.gAmt').value
+  })).filter(o => o.addr && o.amount > 0);
+}
+async function doChain(){
+  const rows = chainRows();
+  if(rows.length < 1){ alert('At least one payee is required'); return; }
+  clearPlan();
+  const r = await api('/transfer/batch',
+    {from:$('gFrom').value, to:rows, remark:'ui-batch'});
+  log(r);
+  if(fail(r)){
+    await refresh();
+    $('sub').textContent = 'batch not submitted (atomic rollback, no partial success): ' +
+                           (r.error || r.code || '');
+    return;
+  }
+  await refresh();
+  $('sub').textContent = 'batch admitted to the mempool: ' + r.count + ' tx(s) (same or different blocks)';
+}
+
+// ---------------------------------------------------------------- Pending plan (CCO two-phase)
+function renderPlan(){
+  const card = $('planCard');
+  if(!PLAN){ card.style.display = 'none'; return; }
+  card.style.display = '';
+  $('planKind').textContent = 'POST /cco';
+  $('planMeta').textContent = PLAN.meta + ' · total ' + PLAN.items.length + ' tx(s), of which ' +
+    PLAN.items.filter(i => !i.unsigned).length + ' need signatures';
+  $('planItems').innerHTML = PLAN.items.map((it,i) =>
+    '<div class="pitem"><div><b>item '+(i+1)+'</b> ' + esc(it.label) +
+    ' <span class="tag">' + esc(short(it.tx && it.tx.txid,16)) + '</span></div>' +
+    (it.unsigned
+      ? '<div class="hint">signature-free: submitted with the bundle; stage 2 clears permit automatically</div>'
+      : '<div class="hint mono">payload: ' + esc(it.payload) + '</div>' +
+        '<div class="line"><label>signature hex</label><input id="sig_'+i+'" size="68" ' +
+        'placeholder="64B / 128 hex characters"></div>') +
+    '<details><summary class="hint">view tx JSON</summary><pre class="mono">' +
+    esc(JSON.stringify(it.tx,null,1)) + '</pre></details></div>').join('');
+  $('planRaw').textContent = JSON.stringify(PLAN.raw,null,1);
+}
+function clearPlan(){ PLAN = null; renderPlan(); }
+
+async function submitPlan(){
+  if(!PLAN) return;
+  const sigs = [];
+  for(let i=0; i<PLAN.items.length; i++){
+    if(PLAN.items[i].unsigned) continue;
+    const v = (($('sig_'+i) || {}).value || '').trim();
+    if(!/^[0-9a-fA-F]{128}$/.test(v)){
+      alert('item '+(i+1)+' signature must be 64B hex (128 hex characters)'); return;
+    }
+    sigs.push(v);
+  }
+  const cco = PLAN.items.find(i => !i.unsigned);
+  const split = PLAN.items.find(i => i.unsigned);
+  const body = {cco:cco.tx, signature:sigs[0], pair_id:PLAN.id};
+  if(split) body.split = split.tx;
+  const r = await api('/cco', body);
+  log(r); if(fail(r)) return;
+  clearPlan(); refresh();
+}
+
+// ---------------------------------------------------------------- (4) manual submit
+function renderInPick(){
+  const mode = $('mode').value;
+  $('toWrap').style.display = (mode === 'mint') ? '' : 'none';
+  $('inPick').innerHTML = (mode === 'mint')
+    ? '<i>mint: no inputs; the node first requests a y authorization and the output goes to the recipient below.</i>'
+    : '<i>burn: spends one whole in-chain UTXO and produces no output; the amount must equal that UTXO exactly.</i>';
+}
+function onToPick(){
+  $('toText').value = $('to').value;
+  const r = document.querySelector('input[name=toType][value=pub]'); if(r) r.checked = true;
+}
+function ownedBy(u, signer){
+  return u.addr === signer || u.addr === ((S.accounts || {})[signer] || {}).pub;
+}
+async function submitTx(){
+  const mode = $('mode').value, amount = +$('amount').value, signer = $('signer').value;
+  const body = {signer:signer, remark:mode, ins:[], outs:[]};
+  if(mode === 'mint'){
+    let to = ($('toText').value || '').trim();
+    const toType = (document.querySelector('input[name=toType]:checked') || {}).value || 'auto';
+    if(!to) to = $('to').value;
+    if(toType === 'user'){
+      to = Array.from(new TextEncoder().encode(to)).map(b => b.toString(16).padStart(2,'0')).join('');
+    }
+    body.outs = [{amount:amount, to:to, dst:S.chain_id}];
+    body.auth = await api('/authorize', {op:'mint', chain_id:S.chain_id, amount:amount});
+  } else {
+    const local = PICK.filter(u => ownedBy(u,signer) && u.chain_id === S.chain_id && u.amount === amount);
+    if(!local.length){ alert('no in-chain UTXO matches the amount (burn destroys one whole UTXO, so the amount must equal it)'); return; }
+    body.ins = [{ref:local[0].txid, index:local[0].index, src:S.chain_id}];
+    body.auth = await api('/authorize', {op:'burn', chain_id:S.chain_id, amount:amount});
+  }
+  let r = await api('/submit', body);
+  for(let i = 0; i < 6 && r && r.code === 'AUTH_NOT_ON_Y'; i++){
+    log({wait_y: i + 1, code: r.code});
+    await new Promise(z => setTimeout(z, 1500));
+    r = await api('/submit', body);
+  }
+  log(r); out(r);
+  if(fail(r)) return;
+  refresh();
+}
+// ---------------------------------------------------------------- (5) offline tx simulation
+let OFF = {quote:null, decls:null, signH:0};
+function offCfg(){
+  return {from:$('oFrom').value, to:$('oTo').value.trim() || 'bob',
+          amount:+$('oAmt').value,
+          remark:$('oRemark').value.trim() || 'order-1'};
+}
+function offPrint(tag, o){
+  const el = $('offLog');
+  el.textContent += '\n===== ' + tag + ' =====\n' + JSON.stringify(o, null, 1) + '\n';
+  el.scrollTop = el.scrollHeight;
+}
+function offErrCode(r){
+  if(r && r.code) return r.code;
+  try { return (JSON.parse((r && r.body) || '{}')).code || ''; }
+  catch(e){ return ''; }
+}
+async function offAccounts(){
+  offPrint('0  GET /offline/accounts (offline account view)',
+           await api('/offline/accounts'));
+}
+async function offQuote(){
+  const c = offCfg();
+  OFF.quote = await api('/quote', {to:c.to, amount:c.amount, remark:c.remark});
+  offPrint('① POST /quote (B issues the number + sigma_B; the node co-signs in the demo)', OFF.quote);
+}
+async function offVerify(){
+  if(!OFF.quote){ alert('click "① B issues a number" first'); return; }
+  const c = offCfg();
+  const v = await api('/quote/verify',
+    {quote:OFF.quote, expect_addr:c.to, expect_amount:c.amount, payer:c.from});
+  offPrint('② POST /quote/verify (A verifies before signing)', v);
+  if(offErrCode(v) === 'TRUST_ANCHOR_MISSING'){
+    offPrint('② security design note',
+      'No BLS master public key P_pub is pinned on this host => verification is refused by design (no fallback to the node bls_pub). ' +
+      'In production pin it first with trust_pin.py from the issuing document; the demo may skip this and keep signing.');
+  }
+}
+async function offPrepare(){
+  const c = offCfg(), s0 = await api('/state');
+  const acc = await api('/accounts?account=' + encodeURIComponent(c.from));
+  if((((acc.accounts || [])[0] || {}).balance || 0) > 0) return;
+  const a = await api('/authorize',
+    {op:'mint', chain_id:s0.chain_id, amount:1000});
+  const r = await api('/submit',
+    {signer:c.from, remark:'offline-prepare', ins:[],
+     outs:[{amount:1000, to:c.from, dst:s0.chain_id}], auth:a});
+  offPrint('prep: payer has no balance => mint 1000', r);
+  const t0 = Date.now();
+  while(Date.now() - t0 < 45000){
+    const s = await api('/state');
+    if(s.height > s0.height && s.mempool === 0) break;
+    await new Promise(x => setTimeout(x, 500));
+  }
+}
+async function offSign(){
+  const c = offCfg();
+  await offPrepare();
+  OFF.signH = (await api('/state')).height;
+  const r = await api('/transfer',
+    {from:c.from, addr:c.to, amount:c.amount, offline:true, remark:c.remark});
+  OFF.decls = r.decls || null;
+  offPrint('③ POST /transfer {offline:true} (A signs the ticket; co-signed and admitted directly)', r);
+  if(OFF.decls) offPrint('③ hand-over-able ticket body (decls)', OFF.decls);
+}
+async function offMined(){
+  if(!OFF.decls){ alert('click "③ A signs the ticket" first'); return; }
+  const t0 = Date.now();
+  let ok = false;
+  while(Date.now() - t0 < 60000){
+    const s = await api('/state');
+    if(s.height > OFF.signH && s.mempool === 0){ ok = true; break; }
+    await new Promise(x => setTimeout(x, 500));
+  }
+  const c = offCfg();
+  offPrint('④ block status', {ok:ok, height:(await api('/state')).height});
+  offPrint('④ GET /accounts?account=' + c.to,
+    await api('/accounts?account=' + encodeURIComponent(c.to) + '&history=5'));
+}
+async function offReplay(){
+  if(!OFF.decls){ alert('click "③ A signs the ticket" first'); return; }
+  const r = await api('/transfer', {decls:OFF.decls});
+  offPrint('⑤ replay the same ticket with POST /transfer {decls}', r);
+  offPrint('⑤ criterion', offErrCode(r) === 'DECL_REPLAY'
+    ? '✓ one number per payee is usable once (DECL_REPLAY)'
+    : '✗ did not get the expected DECL_REPLAY');
+}
+async function offIssue(){
+  const c = offCfg(), s = await api('/state');
+  const r = await api('/offline/issue',
+    {handle:c.from + '-off', main:c.from, expiry_height:(s.height || 0) + 100});
+  offPrint('ops POST /offline/issue (identity_priv goes to the owner only; config_entry needs a config write and restart)', r);
+}
+async function offReclaim(){
+  offPrint('ops POST /offline/reclaim (sweep expired pools)',
+    await api('/offline/reclaim', {max_txs:4}));
+}
+function offClear(){
+  OFF = {quote:null, decls:null, signH:0};
+  $('offLog').textContent = '';
+}
+async function offAll(){
+  offClear();
+  await offAccounts();
+  await offQuote();
+  await offVerify();
+  await offSign();
+  await offMined();
+  await offReplay();
+  await offReclaim();
+  refresh();
+}
+
+async function sync(){ log(await api('/sync',{})); refresh(); }
+async function reg(){ log(await api('/register',{})); }
+
+['signer','mode'].forEach(id => $(id).addEventListener('change', renderInPick));
+addRow('bob', 50);
+refresh(); setInterval(refresh, 4000);
+</script>
+</html>

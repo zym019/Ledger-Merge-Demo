@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>pocdemo process monitor</title>
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--line:#30363d;--fg:#c9d1d9;--dim:#8b949e;
+--ok:#3fb950;--bad:#f85149;--acc:#58a6ff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);
+font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,
+"PingFang SC","Microsoft YaHei",sans-serif}
+header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;
+gap:12px;padding:14px 20px;border-bottom:1px solid var(--line);position:sticky;
+top:0;background:rgba(13,17,23,.94);backdrop-filter:blur(6px);z-index:5}
+h1{font-size:16px;margin:0;font-weight:600;letter-spacing:.3px}
+.badge{font-size:11px;padding:2px 8px;border-radius:999px;background:#1f6feb22;
+color:var(--acc);border:1px solid #1f6feb55;margin-left:8px}
+.meta{display:flex;align-items:center;gap:14px;color:var(--dim);font-size:12px;flex-wrap:wrap}
+button{background:#21262d;color:var(--fg);border:1px solid var(--line);border-radius:6px;
+padding:4px 10px;cursor:pointer;font-size:12px}
+button:hover{border-color:var(--acc);color:var(--acc)}
+main{padding:0 20px 40px}
+h2{font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.9px;
+margin:24px 0 8px;font-weight:600}
+.hint{color:#484f58;text-transform:none;letter-spacing:0;font-weight:400;margin-left:6px}
+table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);
+border-radius:8px;overflow:hidden}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{font-size:11px;color:var(--dim);font-weight:500;text-transform:uppercase;
+letter-spacing:.6px;background:#1c2128}
+tr:last-child td{border-bottom:none}
+tbody tr:hover td{background:#1c2128}
+tr.off td{opacity:.42}
+td.name{font-weight:600;color:#fff}
+td.num{font-variant-numeric:tabular-nums;color:var(--dim)}
+td.detail{white-space:normal;color:#a5b4c8;font-size:12px;max-width:430px}
+td.cmd{color:#6e7681;font-size:11px;max-width:300px;overflow:hidden;
+text-overflow:ellipsis;white-space:nowrap}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;
+vertical-align:1px}
+.dot.ok{background:var(--ok);box-shadow:0 0 6px #3fb95088}
+.dot.down{background:var(--bad)}
+.note{color:#6e7681;font-size:12px;margin:6px 2px 0}
+code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+code{color:#a5b4c8;font-size:11px}
+td.mono{font-size:11px;color:#8b949e}
+.ybar{display:flex;gap:18px;align-items:center;flex-wrap:wrap;padding:10px 12px;
+background:var(--panel);border:1px solid var(--line);border-radius:8px;margin-bottom:8px;
+font-size:12px;color:var(--dim)}
+.ybar b{color:var(--fg);font-variant-numeric:tabular-nums;font-weight:600}
+body.err header{border-bottom-color:var(--bad)}
+@media(max-width:940px){td.cmd,th.cmd{display:none}
+td.detail{max-width:260px}}
+</style>
+</head>
+<body>
+<header>
+  <div><h1>pocdemo process monitor<span id="backend" class="badge">—</span></h1></div>
+  <div class="meta">
+    <span id="summary">—</span>
+    <span id="updated">—</span>
+    <label><input type="checkbox" id="auto" checked> auto refresh 2s</label>
+    <button id="refresh">Refresh</button>
+  </div>
+</header>
+<main>
+  <h2>Chain processes <span class="hint">y / x1 / x2 / x3</span></h2>
+  <table>
+    <thead><tr><th>Status</th><th>Name</th><th>Port</th><th>PID</th><th>CPU</th>
+    <th>Memory</th><th>Uptime</th><th>Key metrics</th><th class="cmd">Command</th></tr></thead>
+    <tbody id="chain"></tbody>
+  </table>
+
+  <h2>y chain <span class="hint">merger: stores only source headers + inclusion root, never transaction plaintext</span></h2>
+  <div class="ybar">
+    <span>y blocks <b id="y-nblocks">—</b></span>
+    <span>pending <b id="y-pending">—</b></span>
+    <span>tree_y <code id="y-tree">—</code></span>
+  </div>
+  <table>
+    <thead><tr><th>y height</th><th>inclusions</th><th>root_y</th><th>block hash</th></tr></thead>
+    <tbody id="yblocks"></tbody>
+  </table>
+  <div id="yblocks-note" class="note"></div>
+
+  <h2>Registered source chains</h2>
+  <table>
+    <thead><tr><th>chain</th><th>url</th><th>latest height</th></tr></thead>
+    <tbody id="ychains"></tbody>
+  </table>
+
+  <h2>TEE members <span class="hint">t1-t4 (enclave mode; offline is normal in sim mode)</span></h2>
+  <table>
+    <thead><tr><th>Status</th><th>Name</th><th>Port</th><th>PID</th><th>CPU</th>
+    <th>Memory</th><th>Uptime</th><th>Key metrics</th><th class="cmd">Command</th></tr></thead>
+    <tbody id="tee"></tbody>
+  </table>
+  <div id="teeNote" class="note"></div>
+</main>
+<script>
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g,
+  c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function fmtUp(s){
+  if (s == null) return '—';
+  const h = Math.floor(s/3600), m = Math.floor(s%3600/60), x = s%60;
+  return h ? h+'h'+m+'m' : (m ? m+'m'+x+'s' : x+'s');
+}
+function detailText(d){
+  if (d == null) return '—';
+  if (typeof d !== 'object') return esc(d);
+  return Object.entries(d).map(([k,v]) => esc(k)+'='+esc(v)).join(' · ');
+}
+function row(it){
+  const ok = it.online;
+  return '<tr class="'+(ok?'':'off')+'">'
+    + '<td><span class="dot '+(ok?'ok':'down')+'"></span>'+(ok?'online':'offline')+'</td>'
+    + '<td class="name">'+esc(it.name)+'</td>'
+    + '<td class="num">'+(it.port||'—')+'</td>'
+    + '<td class="num">'+(it.pid||'—')+'</td>'
+    + '<td class="num">'+(it.cpu==null?'—':it.cpu+'%')+'</td>'
+    + '<td class="num">'+(it.rss_mb==null?'—':it.rss_mb+' MB')+'</td>'
+    + '<td class="num">'+fmtUp(it.uptime_s)+'</td>'
+    + '<td class="detail">'+detailText(it.detail)+'</td>'
+    + '<td class="cmd" title="'+esc(it.cmdline)+'">'+esc(it.cmdline||'—')+'</td>'
+    + '</tr>';
+}
+const cut = (s, n) => (s ? String(s).slice(0, n) + '…' : '—');
+function renderY(y){
+  const on = !!(y && y.online);
+  const $ = id => document.getElementById(id);
+  $('y-nblocks').textContent = on ? (y.n_blocks ?? '—') : '—';
+  $('y-pending').textContent = on ? (y.pending ?? '—') : '—';
+  $('y-tree').textContent = on ? cut(y.tree_y, 20) : '—';
+  $('y-tree').title = on ? (y.tree_y || '') : '';
+
+  $('yblocks').innerHTML = (!on || !y.blocks.length)
+    ? '<tr><td colspan="4">' + (on ? '(no y blocks yet)' : 'y unreachable') + '</td></tr>'
+    : y.blocks.map(b =>
+        '<tr><td class="num">' + esc(b.height) + '</td>'
+        + '<td class="num">' + esc(b.n_included ?? '—') + '</td>'
+        + '<td class="mono" title="' + esc(b.root_y) + '">' + esc(cut(b.root_y, 18)) + '</td>'
+        + '<td class="mono" title="' + esc(b.hash) + '">' + esc(cut(b.hash, 18)) + '</td></tr>'
+      ).join('');
+  $('yblocks-note').textContent = (on && y.blocks_truncated)
+    ? 'showing the last ' + y.blocks.length + ' blocks (of ' + y.n_blocks + ')' : '';
+
+  const ch = Object.entries(on ? (y.chains || {}) : {});
+  $('ychains').innerHTML = ch.length
+    ? ch.map(([k, v]) => '<tr><td class="name">' + esc(k) + '</td>'
+        + '<td class="mono" title="' + esc(v.url) + '">' + esc(cut(v.url, 26)) + '</td>'
+        + '<td class="num">' + esc(v.last_height ?? '—') + '</td></tr>').join('')
+    : '<tr><td colspan="3">—</td></tr>';
+}
+function render(d){
+  document.getElementById('backend').textContent = 'TEE mode: '+d.tee_backend;
+  document.getElementById('summary').textContent =
+    'online '+d.summary.online+'/'+d.summary.total;
+  document.getElementById('updated').textContent =
+    'updated '+new Date(d.ts*1000).toLocaleTimeString();
+  const g = {chain:[], tee:[]};
+  d.items.forEach(i => { if (g[i.role]) g[i.role].push(i); });
+  document.getElementById('chain').innerHTML = g.chain.map(row).join('');
+  renderY(d.y);
+  document.getElementById('tee').innerHTML =
+    g.tee.map(row).join('') || '<tr><td colspan="9">—</td></tr>';
+  const off = g.tee.length > 0 && g.tee.every(i => !i.online);
+  let note = '';
+  if (off && d.tee_backend === 'sim')
+    note = 'sim mode: TEE shares run inside the chain process, t1-t4 have no separate process, being offline is expected.';
+  else if (off && d.tee_backend === 'enclave')
+    note = 'enclave mode but t1-t4 are all offline: check tee/start.sh and the enclave logs.';
+  document.getElementById('teeNote').textContent = note;
+  document.body.classList.remove('err');
+}
+let timer = null;
+async function tick(){
+  try{
+    const r = await fetch('/api/status', {cache:'no-store'});
+    render(await r.json());
+  }catch(e){
+    document.getElementById('summary').textContent = 'monitor service unreachable';
+    document.body.classList.add('err');
+  }
+}
+function setAuto(on){
+  if (timer) { clearInterval(timer); timer = null; }
+  if (on) timer = setInterval(tick, 2000);
+}
+document.getElementById('auto').addEventListener('change',
+  e => setAuto(e.target.checked));
+document.getElementById('refresh').addEventListener('click', tick);
+tick(); setAuto(document.getElementById('auto').checked);
+</script>
+</body>
+</html>
