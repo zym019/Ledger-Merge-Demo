@@ -1,0 +1,2640 @@
+diff --git a/crates/m4-prover/Cargo.toml b/crates/m4-prover/Cargo.toml
+index 6cc7586..7808ceb 100644
+--- a/crates/m4-prover/Cargo.toml
++++ b/crates/m4-prover/Cargo.toml
+@@ -22,6 +22,8 @@ binius-ip-prover = { path = "../ip-prover" }
+ binius-m4-verifier = { path = "../m4-verifier" }
+ binius-math = { path = "../math" }
+ binius-prover = { path = "../prover" }
++binius-spartan-frontend = { path = "../spartan-frontend" }
++binius-spartan-prover = { path = "../spartan-prover" }
+ binius-transcript = { path = "../transcript" }
+ binius-utils = { path = "../utils" }
+ binius-verifier = { path = "../verifier" }
+@@ -29,8 +31,9 @@ bytemuck.workspace = true
+ digest.workspace = true
+ # Enabled by the `test-circuits` feature only.
+ k256 = { workspace = true, features = ["arithmetic"], optional = true }
+-rand = { workspace = true, optional = true }
++rand.workspace = true
+ tracing.workspace = true
++thiserror.workspace = true
+ 
+ [dev-dependencies]
+ assert_matches = { workspace = true }
+@@ -47,7 +50,7 @@ tracing-subscriber = { workspace = true }
+ [features]
+ default = []
+ # Circuits over primitives, shared by this crate's proving benchmarks and timing tests.
+-test-circuits = ["dep:binius-circuits", "dep:k256", "dep:rand"]
++test-circuits = ["dep:binius-circuits", "dep:k256"]
+ 
+ [[bench]]
+ name = "keccak_witness_gen"
+diff --git a/crates/m4-prover/src/composite.rs b/crates/m4-prover/src/composite.rs
+index fd36b87..eeea4a7 100644
+--- a/crates/m4-prover/src/composite.rs
++++ b/crates/m4-prover/src/composite.rs
+@@ -1,455 +1,563 @@
+-// Copyright 2026 The Binius Developers
+-
+-//! Proving a whole [`ConstraintSystemM4`](binius_core::constraint_system::m4::ConstraintSystemM4):
+-//! the main chip and every numbered chip.
+-
+-use std::{iter, marker::PhantomData};
+-
+-use binius_compute::{Allocator, BufferPool};
+-use binius_core::{
+-	Word,
+-	constraint_system::{InoutSegment, m4::WitnessM4},
+-};
+-use binius_field::PackedField;
+-use binius_hash_prover::ParallelHashSuite;
+-use binius_iop_prover::{basefold::compiler::BaseFoldProverCompiler, channel::IOPProverChannel};
+-use binius_ip_prover::channel::WordIPProverChannel;
+-use binius_m4_verifier::{IOPVerifierM4, VerifierM4};
+-use binius_math::ntt::{NeighborsLastMultiThread, domain_context::GaoMateerPreExpanded};
+-use binius_prover::{Error, protocols::shift::KeyCollection};
+-use binius_transcript::{ProverTranscript, fiat_shamir::Challenger};
+-use binius_utils::SerializeBytes;
+-use binius_verifier::config::B128;
+-use digest::Output;
+-
+-use crate::prove::{IOPProver, ProverNtt};
+-
+-/// IOP prover for a composite M4 system.
+-///
+-/// It mirrors [`IOPVerifierM4`] sub-system for sub-system: the Binius64 prover for the main chip,
+-/// which runs once, and this crate's data-parallel [`IOPProver`] for each numbered chip's batch of
+-/// instances. The sub-proofs share one channel, and so one Fiat-Shamir transcript and one combined
+-/// FRI opening.
+-///
+-/// ## What a composite proof does not prove
+-///
+-/// Chip calls are unconstrained; see [`IOPVerifierM4`] for what that leaves out.
+-pub struct IOPProverM4 {
+-	/// The prover for the main chip, which runs once.
+-	main: binius_prover::IOPProver,
+-	/// The prover for each numbered chip's batch of instances, indexed by chip ID.
+-	chips: Vec<IOPProver>,
+-}
+-
+-impl IOPProverM4 {
+-	/// Builds the sub-provers matching an IOP verifier, deriving each one's shift keys.
+-	///
+-	/// The main chip's keys are built over the public segment, since its inout values are the
+-	/// statement; every chip's are built over the hidden segment, since its inout values are
+-	/// committed with the private ones. The two are not interchangeable.
+-	pub fn new(iop_verifier: &IOPVerifierM4) -> Self {
+-		let main_cs = iop_verifier.main().constraint_system();
+-		let main = binius_prover::IOPProver::new(
+-			iop_verifier.main().clone(),
+-			KeyCollection::build(main_cs, InoutSegment::Public),
+-		);
+-
+-		let chips = iop_verifier
+-			.chips()
+-			.iter()
+-			.map(|chip| {
+-				let key_collection =
+-					KeyCollection::build(chip.constraint_system(), InoutSegment::Hidden);
+-				IOPProver::new(chip.clone(), key_collection)
+-			})
+-			.collect();
+-
+-		Self { main, chips }
+-	}
+-
+-	/// The prover for the main chip.
+-	pub const fn main(&self) -> &binius_prover::IOPProver {
+-		&self.main
+-	}
+-
+-	/// The provers for the numbered chips, indexed by chip ID.
+-	pub fn chips(&self) -> &[IOPProver] {
+-		&self.chips
+-	}
+-
+-	/// Proves that a witness satisfies the composite system, using an IOP channel.
+-	///
+-	/// The sub-proofs run on one channel in the order
+-	/// [`IOPVerifierM4::verify`](binius_m4_verifier::IOPVerifierM4::verify) reads them — the main
+-	/// chip, then the chips in ID order. One channel is one Fiat-Shamir transcript, so the two
+-	/// orders must agree exactly.
+-	///
+-	/// The main chip's prover observes its own inout values from the witness, so the statement is
+-	/// not a separate argument here as it is on the verifier.
+-	///
+-	/// ## Preconditions
+-	/// * the witness holds one table per chip of the system this prover was built for
+-	///
+-	/// # Errors
+-	///
+-	/// Returns an error if the main chip's witness does not fit its committed shape.
+-	pub fn prove<P, Channel, A>(
+-		&self,
+-		witness: &WitnessM4,
+-		channel: &mut Channel,
+-		alloc: &A,
+-	) -> Result<(), Error>
+-	where
+-		P: PackedField<Scalar = B128>,
+-		Channel: IOPProverChannel<P, A> + WordIPProverChannel<B128, Word = Word>,
+-		A: Allocator,
+-	{
+-		// A short witness would leave the trailing chips' oracles unsent while the verifier still
+-		// reads them, so hold the two to the same length rather than letting `zip` truncate.
+-		assert_eq!(
+-			witness.tables.len(),
+-			self.chips.len(),
+-			"the witness must hold one table per chip of the system this prover was built for"
+-		);
+-
+-		self.main.prove::<_, P, _>(&witness.main, channel, alloc)?;
+-		for (prover, table) in iter::zip(&self.chips, &witness.tables) {
+-			prover.prove_chip::<P, _, _, _>(table, channel, alloc);
+-		}
+-		Ok(())
+-	}
+-}
+-
+-/// Proves a composite M4 system.
+-///
+-/// Built from a [`VerifierM4`], so both sides share one set of FRI parameters.
+-///
+-/// See [`IOPVerifierM4`] for what a composite proof does and does not establish.
+-pub struct ProverM4<P, H>
+-where
+-	P: PackedField<Scalar = B128>,
+-	H: ParallelHashSuite,
+-{
+-	iop_prover: IOPProverM4,
+-	/// The precomputed BaseFold prover, holding the NTT and the FRI parameters.
+-	basefold_compiler: BaseFoldProverCompiler<P, ProverNtt>,
+-	/// The pool that recycles this prover's working buffers. It lives for the prover's lifetime,
+-	/// so blocks freed by one proof are reused by the next.
+-	pool: BufferPool,
+-	/// The prover creates its Merkle transcript channels with the hash suite `H`, matching the
+-	/// verifier it was built from.
+-	_hash_marker: PhantomData<H>,
+-}
+-
+-impl<P, H> ProverM4<P, H>
+-where
+-	P: PackedField<Scalar = B128>,
+-	H: ParallelHashSuite,
+-	Output<H::LeafHash>: SerializeBytes,
+-{
+-	/// Builds the prover from a verifier, inheriting its sub-systems and FRI parameters.
+-	///
+-	/// The prover encodes the codeword with the multithreaded NTT, spread across the cores.
+-	/// Reusing the verifier's compiler keeps both sides on one set of FRI parameters.
+-	pub fn setup(verifier: &VerifierM4<H>) -> Self {
+-		// Reuse the verifier's evaluation domain so both sides agree on the code: its compiler
+-		// fixed that domain as the Gao-Mateer basis of this dimension.
+-		let domain_context =
+-			GaoMateerPreExpanded::generate(verifier.iop_compiler().max_log_domain_size());
+-
+-		// Spread the NTT across the available cores.
+-		let log_num_shares = binius_utils::rayon::current_num_threads().ilog2() as usize;
+-		let ntt = NeighborsLastMultiThread::new(domain_context, log_num_shares);
+-
+-		// Inherit the verifier's oracle specs and FRI parameters verbatim.
+-		let basefold_compiler =
+-			BaseFoldProverCompiler::from_verifier_compiler(verifier.iop_compiler(), ntt);
+-
+-		Self {
+-			iop_prover: IOPProverM4::new(verifier.iop_verifier()),
+-			basefold_compiler,
+-			pool: BufferPool::new(),
+-			_hash_marker: PhantomData,
+-		}
+-	}
+-
+-	/// Returns a reference to the IOP prover.
+-	pub const fn iop_prover(&self) -> &IOPProverM4 {
+-		&self.iop_prover
+-	}
+-
+-	/// Proves that a witness satisfies the composite system.
+-	///
+-	/// Creates the IOP channel from the transcript, delegates to [`IOPProverM4::prove`], then
+-	/// finishes the channel with the combined FRI opening.
+-	///
+-	/// # Errors
+-	///
+-	/// Returns an error if the main chip's witness does not fit its committed shape.
+-	pub fn prove<Challenger_>(
+-		&self,
+-		witness: &WitnessM4,
+-		transcript: &mut ProverTranscript<Challenger_>,
+-	) -> Result<(), Error>
+-	where
+-		Challenger_: Challenger,
+-	{
+-		// Working buffers for this proof are drawn from the prover's pool, recycling blocks freed
+-		// by earlier proofs. The channel commits its Merkle trees out of the same pool.
+-		let alloc = &self.pool;
+-		// A composite proof is transparent: every oracle is committed without a mask, so the
+-		// channel draws no randomness.
+-		let mut channel = self
+-			.basefold_compiler
+-			.create_channel_without_zk_from_transcript::<H, Challenger_, _, _>(transcript, alloc);
+-		self.iop_prover
+-			.prove::<P, _, _>(witness, &mut channel, &alloc)?;
+-
+-		let _scope = tracing::debug_span!("PCS opening").entered();
+-		channel.finish();
+-
+-		Ok(())
+-	}
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-	use binius_core::{
+-		ValueTable, constraint_system::m4::ConstraintSystemM4, error::VerificationM4Error,
+-	};
+-	use binius_field::PackedGhash1x128b;
+-	use binius_hash::StdHashSuite;
+-	use binius_transcript::VerifierTranscript;
+-	use binius_verifier::config::StdChallenger;
+-
+-	use super::*;
+-	use crate::test_utils::{Crc64ChipCircuit, crc64_chip_circuit, crc64_iso_reference};
+-
+-	type P = PackedGhash1x128b;
+-
+-	/// The rate every test proves at.
+-	const LOG_INV_RATE: usize = 1;
+-
+-	/// The message the fixture absorbs, one chip call per word.
+-	const MESSAGE: [u64; 4] = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210, 0, u64::MAX];
+-
+-	/// A message the fixture never absorbs.
+-	///
+-	/// Every word differs from the absorbed one, so no instance of an honest run holds any of them.
+-	const OTHER_MESSAGE: [u64; 4] = [0xdead_beef_dead_beef, 0xcafe_babe_cafe_babe, 1, 0];
+-
+-	/// Builds the composite fixture and an honest witness over the message it absorbs.
+-	fn fixture() -> (Crc64ChipCircuit, ConstraintSystemM4, WitnessM4) {
+-		let c = crc64_chip_circuit(MESSAGE.len());
+-		let cs = c.circuit.to_constraint_system();
+-		let witness = c
+-			.circuit
+-			.generate_witness(|filler| {
+-				for (&wire, &word) in iter::zip(&c.input, &MESSAGE) {
+-					filler[wire] = Word(word);
+-				}
+-			})
+-			.unwrap();
+-
+-		// The witness computes the right thing and satisfies the system, so a proof of it failing
+-		// to verify below is the protocol's fault and not the fixture's.
+-		let output = c.circuit.main.circuit.witness_index(c.output);
+-		assert_eq!(witness.main[output], Word(crc64_iso_reference(&MESSAGE)));
+-		witness.verify(&cs).unwrap();
+-
+-		(c, cs, witness)
+-	}
+-
+-	/// Proves `witness` against `cs` and returns the proof bytes.
+-	fn prove(cs: &ConstraintSystemM4, witness: &WitnessM4) -> Vec<u8> {
+-		let verifier = VerifierM4::setup(cs, LOG_INV_RATE).unwrap();
+-		let prover = ProverM4::<P, StdHashSuite>::setup(&verifier);
+-
+-		let mut transcript = ProverTranscript::new(StdChallenger::default());
+-		prover.prove(witness, &mut transcript).unwrap();
+-		transcript.finalize()
+-	}
+-
+-	/// Proves `witness` and checks that the argument accepts the statement it carries.
+-	fn assert_the_argument_accepts(cs: &ConstraintSystemM4, witness: &WitnessM4) {
+-		let proof = prove(cs, witness);
+-		let verifier = VerifierM4::<StdHashSuite>::setup(cs, LOG_INV_RATE).unwrap();
+-		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof);
+-
+-		// Chip calls being unconstrained is what makes accepting a false statement possible.
+-		// An error here means they have become constrained, so a test built on this pins nothing
+-		// any more and should assert rejection instead.
+-		verifier
+-			.verify(witness.main.inout(), &mut transcript)
+-			.expect("chip calls are unconstrained, so a statement no instance attests to verifies");
+-		transcript.finalize().expect("no trailing proof data");
+-	}
+-
+-	#[test]
+-	fn a_composite_proof_verifies() {
+-		let (_, cs, witness) = fixture();
+-		let proof = prove(&cs, &witness);
+-
+-		let verifier = VerifierM4::<StdHashSuite>::setup(&cs, LOG_INV_RATE).unwrap();
+-		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof);
+-		verifier
+-			.verify(witness.main.inout(), &mut transcript)
+-			.expect("a faithful composite proof verifies");
+-		transcript.finalize().expect("no trailing proof data");
+-	}
+-
+-	#[test]
+-	fn the_prover_mirrors_the_verifier_sub_system_for_sub_system() {
+-		let (_, cs, _) = fixture();
+-		let verifier = VerifierM4::<StdHashSuite>::setup(&cs, LOG_INV_RATE).unwrap();
+-		let prover = ProverM4::<P, StdHashSuite>::setup(&verifier);
+-
+-		assert_eq!(prover.iop_prover().chips().len(), cs.chips.len());
+-	}
+-
+-	#[test]
+-	fn a_proof_is_rejected_against_another_statement() {
+-		let (_, cs, witness) = fixture();
+-		let proof = prove(&cs, &witness);
+-
+-		// Mutation: one inout word of the statement differs from the one proved.
+-		let mut inout = witness.main.inout().to_vec();
+-		inout[0] = Word(inout[0].as_u64() ^ 1);
+-
+-		let verifier = VerifierM4::<StdHashSuite>::setup(&cs, LOG_INV_RATE).unwrap();
+-		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof);
+-		assert!(
+-			verifier.verify(&inout, &mut transcript).is_err(),
+-			"a proof of one statement must not verify against another"
+-		);
+-	}
+-
+-	#[test]
+-	fn a_chip_instance_that_breaks_its_constraints_is_rejected() {
+-		let (_, cs, mut witness) = fixture();
+-
+-		// Mutation: flip a bit of the chip's committed table, so one instance no longer satisfies
+-		// the chip's constraints. Nothing about main changes, so only the chip's sub-proof can
+-		// catch this — which is the point of the test.
+-		let table = &witness.tables[0];
+-		let mut words = table.as_words().to_vec();
+-		words[0] = Word(words[0].as_u64() ^ 1);
+-		witness.tables[0] =
+-			ValueTable::from_hidden_words(table.layout().clone(), table.log_instances(), words);
+-
+-		let proof = prove(&cs, &witness);
+-
+-		let verifier = VerifierM4::<StdHashSuite>::setup(&cs, LOG_INV_RATE).unwrap();
+-		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof);
+-		assert!(
+-			verifier
+-				.verify(witness.main.inout(), &mut transcript)
+-				.is_err(),
+-			"a chip instance that breaks the chip's constraints must not verify"
+-		);
+-	}
+-
+-	#[test]
+-	fn a_composite_proof_does_not_bind_the_message_a_statement_names() {
+-		// A composite proof establishes two things: main's constraints hold, and every committed
+-		// instance satisfies the chip it belongs to.
+-		// It does not establish that an instance is the one a call asked for.
+-		//
+-		// This fixture makes the difference visible, because main constrains almost nothing:
+-		//
+-		//     main       : 1 linear constraint, 0 AND constraints, 4 chip calls
+-		//     constraint : last state ^ final XOR constant ^ digest = 0
+-		//     call i     : (state before word i, word i, state after word i)
+-		//
+-		// Main takes every state from a hint rather than computing it, so the message words reach
+-		// the CRC through the calls alone and appear in no constraint at all.
+-		let (c, cs, mut forged) = fixture();
+-		let slot = |wire| c.circuit.main.circuit.witness_index(wire);
+-
+-		// Mutation: overwrite the message words, leaving every state and every instance alone.
+-		//
+-		//     statement   : the words of one message, the digest of another
+-		//     instance #0 : holds the word that was absorbed
+-		//     call #0     : passes the word that replaced it
+-		for (&wire, &word) in iter::zip(&c.input, &OTHER_MESSAGE) {
+-			forged.main[slot(wire)] = Word(word);
+-		}
+-
+-		// The digest still belongs to the absorbed message, so the statement is now false.
+-		assert_ne!(
+-			forged.main[slot(c.output)],
+-			Word(crc64_iso_reference(&OTHER_MESSAGE)),
+-			"the restated statement must be false, or this test pins nothing"
+-		);
+-
+-		// Walking call to instance catches it on the first word the two disagree on, which is the
+-		// callee's second inout value: the message word it absorbs.
+-		let err = forged.verify(&cs).unwrap_err();
+-		assert!(
+-			matches!(
+-				err,
+-				VerificationM4Error::CallMismatch {
+-					chip_id: 0,
+-					row: 0,
+-					caller: None,
+-					call_index: 0,
+-					word: 1,
+-					passed,
+-					served,
+-				} if passed == OTHER_MESSAGE[0] && served == MESSAGE[0]
+-			),
+-			"{err}"
+-		);
+-
+-		assert_the_argument_accepts(&cs, &forged);
+-	}
+-
+-	#[test]
+-	fn a_composite_proof_does_not_bind_the_digest_a_statement_claims() {
+-		// The register states are as free as the message words: main takes them from hints too, and
+-		// the only constraint holding any of them is the output XOR on the last one.
+-		//
+-		//     last state ^ final XOR constant ^ digest = 0
+-		//
+-		// That is linear in both words, so shifting the two by one delta keeps it satisfied.
+-		// The digest is therefore free to be anything at all, not merely another run's.
+-		let (c, cs, mut forged) = fixture();
+-		let slot = |wire| c.circuit.main.circuit.witness_index(wire);
+-
+-		// Mutation: shift the last state and the digest by the same delta.
+-		// Every instance is left alone, so the only call that stops matching is the last one.
+-		const DELTA: u64 = 0xdead_beef_dead_beef;
+-		let honest_state = forged.main[slot(c.last_state)].as_u64();
+-		let honest_digest = forged.main[slot(c.output)].as_u64();
+-		forged.main[slot(c.last_state)] = Word(honest_state ^ DELTA);
+-		forged.main[slot(c.output)] = Word(honest_digest ^ DELTA);
+-
+-		// The claimed digest is no longer the one the absorbed message hashes to.
+-		assert_ne!(
+-			forged.main[slot(c.output)],
+-			Word(crc64_iso_reference(&MESSAGE)),
+-			"the claimed digest must be false, or this test pins nothing"
+-		);
+-
+-		// The last of the four calls is where it shows: its third inout value is the state the call
+-		// asks for, and the instance serving it still holds the honest one.
+-		let err = forged.verify(&cs).unwrap_err();
+-		assert!(
+-			matches!(
+-				err,
+-				VerificationM4Error::CallMismatch {
+-					chip_id: 0,
+-					row: 3,
+-					caller: None,
+-					call_index: 3,
+-					word: 2,
+-					passed,
+-					served,
+-				} if passed == honest_state ^ DELTA && served == honest_state
+-			),
+-			"{err}"
+-		);
+-
+-		assert_the_argument_accepts(&cs, &forged);
+-	}
+-}
++// Copyright 2026 The Binius Developers
++
++//! Proving a whole [`ConstraintSystemM4`](binius_core::constraint_system::m4::ConstraintSystemM4):
++//! the main chip and every numbered chip.
++
++use std::{iter, marker::PhantomData};
++
++use binius_compute::{Allocator, BufferPool};
++use binius_core::{
++	Word,
++	constraint_system::{InoutSegment, m4::WitnessM4},
++};
++use binius_field::{Field, PackedField};
++use binius_hash_prover::ParallelHashSuite;
++use binius_iop_prover::{basefold::compiler::BaseFoldProverCompiler, channel::IOPProverChannel};
++use binius_ip_prover::channel::WordIPProverChannel;
++use binius_m4_verifier::{IOPVerifierM4, VerifierM4};
++use binius_math::{
++	FieldBuffer, FieldVec,
++	inner_product::inner_product_buffers,
++	ntt::{NeighborsLastMultiThread, domain_context::GaoMateerPreExpanded},
++};
++use binius_prover::{Error, protocols::shift::KeyCollection};
++use binius_transcript::{ProverTranscript, fiat_shamir::Challenger};
++use binius_utils::SerializeBytes;
++use binius_verifier::config::B128;
++use digest::Output;
++
++use crate::prove::{IOPProver, ProverNtt};
++
++/// IOP prover for a composite M4 system.
++///
++/// It mirrors [`IOPVerifierM4`] sub-system for sub-system: the Binius64 prover for the main chip,
++/// which runs once, and this crate's data-parallel [`IOPProver`] for each numbered chip's batch of
++/// instances. The sub-proofs share one channel, and so one Fiat-Shamir transcript and one combined
++/// FRI opening.
++///
++/// ## What a composite proof does not prove
++///
++/// Chip calls are unconstrained; see [`IOPVerifierM4`] for what that leaves out.
++pub struct IOPProverM4 {
++	/// The prover for the main chip, which runs once.
++	main: binius_prover::IOPProver,
++	/// The prover for each numbered chip's batch of instances, indexed by chip ID.
++	chips: Vec<IOPProver>,
++	/// The number of active instances of each numbered chip.
++	chip_n_actives: Vec<usize>,
++}
++
++impl IOPProverM4 {
++	/// Builds the sub-provers matching an IOP verifier, deriving each one's shift keys.
++	///
++	/// The main chip's keys are built over the public segment, since its inout values are the
++	/// statement; every chip's are built over the hidden segment, since its inout values are
++	/// committed with the private ones. The two are not interchangeable.
++	pub fn new(iop_verifier: &IOPVerifierM4) -> Self {
++		let main_cs = iop_verifier.main().constraint_system();
++		let main = binius_prover::IOPProver::new(
++			iop_verifier.main().clone(),
++			KeyCollection::build(main_cs, InoutSegment::Public),
++		);
++
++		let chip_n_actives = iop_verifier.chip_n_actives().to_vec();
++		let chips = iop_verifier
++			.chips()
++			.iter()
++			.map(|chip| {
++				let key_collection =
++					KeyCollection::build(chip.constraint_system(), InoutSegment::Hidden);
++				IOPProver::new(chip.clone(), key_collection)
++			})
++			.collect();
++
++		Self {
++			main,
++			chips,
++			chip_n_actives,
++		}
++	}
++
++	/// The prover for the main chip.
++	pub const fn main(&self) -> &binius_prover::IOPProver {
++		&self.main
++	}
++
++	/// The provers for the numbered chips, indexed by chip ID.
++	pub fn chips(&self) -> &[IOPProver] {
++		&self.chips
++	}
++
++	/// Proves that a witness satisfies the composite system, using an IOP channel.
++	///
++	/// The sub-proofs run on one channel in the order
++	/// [`IOPVerifierM4::verify`](binius_m4_verifier::IOPVerifierM4::verify) reads them — the main
++	/// chip, then the chips in ID order. One channel is one Fiat-Shamir transcript, so the two
++	/// orders must agree exactly.
++	///
++	/// The main chip's prover observes its own inout values from the witness, so the statement is
++	/// not a separate argument here as it is on the verifier.
++	///
++	/// ## Preconditions
++	/// * the witness holds one table per chip of the system this prover was built for
++	///
++	/// # Errors
++	///
++	/// Returns an error if the main chip's witness does not fit its committed shape.
++	pub fn prove<P, Channel, A>(
++		&self,
++		witness: &WitnessM4,
++		channel: &mut Channel,
++		alloc: &A,
++	) -> Result<(), Error>
++	where
++		P: PackedField<Scalar = B128>,
++		Channel: IOPProverChannel<P, A> + WordIPProverChannel<B128, Word = Word>,
++		A: Allocator,
++	{
++		// A short witness would leave the trailing chips' oracles unsent while the verifier still
++		// reads them, so hold the two to the same length rather than letting `zip` truncate.
++		assert_eq!(
++			witness.tables.len(),
++			self.chips.len(),
++			"the witness must hold one table per chip of the system this prover was built for"
++		);
++
++		let (main_oracle, main_packed) =
++			self.main.prove_with_trace::<_, P, _>(&witness.main, channel, alloc)?;
++		let mut chip_oracles = Vec::with_capacity(self.chips.len());
++		let mut chip_packed = Vec::with_capacity(self.chips.len());
++		for (prover, table) in iter::zip(&self.chips, &witness.tables) {
++			let (oracle, packed) =
++				prover.prove_chip_with_trace::<P, _, _, _>(table, channel, alloc);
++			chip_oracles.push(oracle);
++			chip_packed.push(packed);
++		}
++		self.prove_chip_links(
++			&main_oracle,
++			&main_packed,
++			&chip_oracles,
++			&chip_packed,
++			channel,
++			alloc,
++		)?;
++		Ok(())
++	}
++
++	/// The main-chip private-word offset of each chip's link segment; mirrors the verifier's
++	/// layout contract (`IOPVerifierM4::chip_link_segments`).
++	fn chip_link_segments(&self) -> Option<(usize, Vec<(usize, usize)>)> {
++		if std::env::var("CHIP_LINK").ok().as_deref() == Some("0") {
++			return None;
++		}
++		let main_cs = self.main.constraint_system();
++		let mut total = 0usize;
++		let mut segments = Vec::with_capacity(self.chips.len());
++		for (k, chip) in self.chips.iter().enumerate() {
++			let chip_cs = chip.constraint_system();
++			let n_active = *self.chip_n_actives.get(k)?;
++			if n_active == 0 || chip_cs.n_inout == 0 {
++				return None;
++			}
++			let log_instances = binius_utils::checked_arithmetics::log2_ceil_usize(n_active);
++			if log_instances == 0 && chip_cs.n_inout % 2 != 0 {
++				return None;
++			}
++			let len = chip_cs.n_inout << log_instances;
++			segments.push((total, len));
++			total = total.checked_add(len)?;
++		}
++		if total == 0 || main_cs.n_private < total || (main_cs.n_private - total) % 2 != 0 {
++			return None;
++		}
++		Some((main_cs.n_private - total, segments))
++	}
++
++	fn prove_chip_links<P, Channel, A>(
++		&self,
++		main_oracle: &Channel::Oracle,
++		main_packed: &FieldVec<P, A>,
++		chip_oracles: &[Channel::Oracle],
++		chip_packed: &[FieldVec<P, A>],
++		channel: &mut Channel,
++		alloc: &A,
++	) -> Result<(), Error>
++	where
++		P: PackedField<Scalar = B128>,
++		Channel: IOPProverChannel<P, A> + WordIPProverChannel<B128, Word = Word>,
++		A: Allocator,
++	{
++		let Some((start_word, segments)) = self.chip_link_segments() else {
++			return Ok(());
++		};
++		let main_log = main_packed.log_len();
++		for (k, (seg_word, len)) in segments.iter().enumerate() {
++			let first = (start_word + seg_word) / 2;
++			let n_elems = len / 2;
++			let chip_log = chip_packed[k].log_len();
++			assert!(first + n_elems <= 1 << main_log);
++			assert!(n_elems <= 1 << chip_log);
++
++			// Random linear combination weights α^j, sampled in the same order as the verifier.
++			// The transparent buffers carry α^j on the j-th selected element of each side and 0
++			// elsewhere, so the relation tests each per-element equality rather than a bare sum.
++			let alpha: B128 = channel.sample();
++			let mut t_main: FieldVec<P, A> = FieldBuffer::zeros_in(alloc, main_log);
++			let mut w = B128::ONE;
++			for j in 0..n_elems {
++				t_main.set(first + j, w);
++				w = w * alpha;
++			}
++			let mut t_chip: FieldVec<P, A> = FieldBuffer::zeros_in(alloc, chip_log);
++			let mut w = B128::ONE;
++			for j in 0..n_elems {
++				t_chip.set(j, w);
++				w = w * alpha;
++			}
++			let claim_main: B128 = inner_product_buffers(main_packed, &t_main);
++			let claim_chip: B128 = inner_product_buffers(&chip_packed[k], &t_chip);
++			channel.prove_multi_oracle_relation(
++				[
++					(main_oracle.clone(), t_main),
++					(chip_oracles[k].clone(), t_chip),
++				],
++				claim_main + claim_chip,
++			);
++		}
++		Ok(())
++	}
++}
++
++/// Proves a composite M4 system.
++///
++/// Built from a [`VerifierM4`], so both sides share one set of FRI parameters.
++///
++/// See [`IOPVerifierM4`] for what a composite proof does and does not establish.
++pub struct ProverM4<P, H>
++where
++	P: PackedField<Scalar = B128>,
++	H: ParallelHashSuite,
++{
++	iop_prover: IOPProverM4,
++	/// The precomputed BaseFold prover, holding the NTT and the FRI parameters.
++	basefold_compiler: BaseFoldProverCompiler<P, ProverNtt>,
++	/// The pool that recycles this prover's working buffers. It lives for the prover's lifetime,
++	/// so blocks freed by one proof are reused by the next.
++	pool: BufferPool,
++	/// The prover creates its Merkle transcript channels with the hash suite `H`, matching the
++	/// verifier it was built from.
++	_hash_marker: PhantomData<H>,
++}
++
++impl<P, H> ProverM4<P, H>
++where
++	P: PackedField<Scalar = B128>,
++	H: ParallelHashSuite,
++	Output<H::LeafHash>: SerializeBytes,
++{
++	/// Builds the prover from a verifier, inheriting its sub-systems and FRI parameters.
++	///
++	/// The prover encodes the codeword with the multithreaded NTT, spread across the cores.
++	/// Reusing the verifier's compiler keeps both sides on one set of FRI parameters.
++	pub fn setup(verifier: &VerifierM4<H>) -> Self {
++		// Reuse the verifier's evaluation domain so both sides agree on the code: its compiler
++		// fixed that domain as the Gao-Mateer basis of this dimension.
++		let domain_context =
++			GaoMateerPreExpanded::generate(verifier.iop_compiler().max_log_domain_size());
++
++		// Spread the NTT across the available cores.
++		let log_num_shares = binius_utils::rayon::current_num_threads().ilog2() as usize;
++		let ntt = NeighborsLastMultiThread::new(domain_context, log_num_shares);
++
++		// Inherit the verifier's oracle specs and FRI parameters verbatim.
++		let basefold_compiler =
++			BaseFoldProverCompiler::from_verifier_compiler(verifier.iop_compiler(), ntt);
++
++		Self {
++			iop_prover: IOPProverM4::new(verifier.iop_verifier()),
++			basefold_compiler,
++			pool: BufferPool::new(),
++			_hash_marker: PhantomData,
++		}
++	}
++
++	/// Returns a reference to the IOP prover.
++	pub const fn iop_prover(&self) -> &IOPProverM4 {
++		&self.iop_prover
++	}
++
++	/// Proves that a witness satisfies the composite system.
++	///
++	/// Creates the IOP channel from the transcript, delegates to [`IOPProverM4::prove`], then
++	/// finishes the channel with the combined FRI opening.
++	///
++	/// # Errors
++	///
++	/// Returns an error if the main chip's witness does not fit its committed shape.
++	pub fn prove<Challenger_>(
++		&self,
++		witness: &WitnessM4,
++		transcript: &mut ProverTranscript<Challenger_>,
++	) -> Result<(), Error>
++	where
++		Challenger_: Challenger,
++	{
++		// Working buffers for this proof are drawn from the prover's pool, recycling blocks freed
++		// by earlier proofs. The channel commits its Merkle trees out of the same pool.
++		let alloc = &self.pool;
++		// A composite proof is transparent: every oracle is committed without a mask, so the
++		// channel draws no randomness.
++		let mut channel = self
++			.basefold_compiler
++			.create_channel_without_zk_from_transcript::<H, Challenger_, _, _>(transcript, alloc);
++		self.iop_prover
++			.prove::<P, _, _>(witness, &mut channel, &alloc)?;
++
++		let _scope = tracing::debug_span!("PCS opening").entered();
++		channel.finish();
++
++		Ok(())
++	}
++}
++
++#[cfg(test)]
++mod tests {
++	use binius_core::{
++		ValueTable, constraint_system::m4::ConstraintSystemM4, error::VerificationM4Error,
++	};
++	use binius_field::PackedGhash1x128b;
++	use binius_hash::StdHashSuite;
++	use binius_transcript::VerifierTranscript;
++	use binius_verifier::config::StdChallenger;
++
++	use super::*;
++	use crate::test_utils::{Crc64ChipCircuit, crc64_chip_circuit, crc64_iso_reference};
++
++	type P = PackedGhash1x128b;
++
++	/// The rate every test proves at.
++	const LOG_INV_RATE: usize = 1;
++
++	/// The message the fixture absorbs, one chip call per word.
++	const MESSAGE: [u64; 4] = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210, 0, u64::MAX];
++
++	/// A message the fixture never absorbs.
++	///
++	/// Every word differs from the absorbed one, so no instance of an honest run holds any of them.
++	const OTHER_MESSAGE: [u64; 4] = [0xdead_beef_dead_beef, 0xcafe_babe_cafe_babe, 1, 0];
++
++	/// Builds the composite fixture and an honest witness over the message it absorbs.
++	fn fixture() -> (Crc64ChipCircuit, ConstraintSystemM4, WitnessM4) {
++		let c = crc64_chip_circuit(MESSAGE.len());
++		let cs = c.circuit.to_constraint_system();
++		let witness = c
++			.circuit
++			.generate_witness(|filler| {
++				for (&wire, &word) in iter::zip(&c.input, &MESSAGE) {
++					filler[wire] = Word(word);
++				}
++			})
++			.unwrap();
++
++		// The witness computes the right thing and satisfies the system, so a proof of it failing
++		// to verify below is the protocol's fault and not the fixture's.
++		let output = c.circuit.main.circuit.witness_index(c.output);
++		assert_eq!(witness.main[output], Word(crc64_iso_reference(&MESSAGE)));
++		witness.verify(&cs).unwrap();
++
++		(c, cs, witness)
++	}
++
++	/// Proves `witness` against `cs` and returns the proof bytes.
++	fn prove(cs: &ConstraintSystemM4, witness: &WitnessM4) -> Vec<u8> {
++		let verifier = VerifierM4::setup(cs, LOG_INV_RATE).unwrap();
++		let prover = ProverM4::<P, StdHashSuite>::setup(&verifier);
++
++		let mut transcript = ProverTranscript::new(StdChallenger::default());
++		prover.prove(witness, &mut transcript).unwrap();
++		transcript.finalize()
++	}
++
++	/// Proves `witness` and checks that the argument accepts the statement it carries.
++	fn assert_the_argument_accepts(cs: &ConstraintSystemM4, witness: &WitnessM4) {
++		let proof = prove(cs, witness);
++		let verifier = VerifierM4::<StdHashSuite>::setup(cs, LOG_INV_RATE).unwrap();
++		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof);
++
++		// Chip calls being unconstrained is what makes accepting a false statement possible.
++		// An error here means they have become constrained, so a test built on this pins nothing
++		// any more and should assert rejection instead.
++		verifier
++			.verify(witness.main.inout(), &mut transcript)
++			.expect("chip calls are unconstrained, so a statement no instance attests to verifies");
++		transcript.finalize().expect("no trailing proof data");
++	}
++
++	#[test]
++	fn a_composite_proof_verifies() {
++		let (_, cs, witness) = fixture();
++		let proof = prove(&cs, &witness);
++
++		let verifier = VerifierM4::<StdHashSuite>::setup(&cs, LOG_INV_RATE).unwrap();
++		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof);
++		verifier
++			.verify(witness.main.inout(), &mut transcript)
++			.expect("a faithful composite proof verifies");
++		transcript.finalize().expect("no trailing proof data");
++	}
++
++	#[test]
++	fn the_prover_mirrors_the_verifier_sub_system_for_sub_system() {
++		let (_, cs, _) = fixture();
++		let verifier = VerifierM4::<StdHashSuite>::setup(&cs, LOG_INV_RATE).unwrap();
++		let prover = ProverM4::<P, StdHashSuite>::setup(&verifier);
++
++		assert_eq!(prover.iop_prover().chips().len(), cs.chips.len());
++	}
++
++	#[test]
++	fn a_proof_is_rejected_against_another_statement() {
++		let (_, cs, witness) = fixture();
++		let proof = prove(&cs, &witness);
++
++		// Mutation: one inout word of the statement differs from the one proved.
++		let mut inout = witness.main.inout().to_vec();
++		inout[0] = Word(inout[0].as_u64() ^ 1);
++
++		let verifier = VerifierM4::<StdHashSuite>::setup(&cs, LOG_INV_RATE).unwrap();
++		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof);
++		assert!(
++			verifier.verify(&inout, &mut transcript).is_err(),
++			"a proof of one statement must not verify against another"
++		);
++	}
++
++	#[test]
++	fn a_chip_instance_that_breaks_its_constraints_is_rejected() {
++		let (_, cs, mut witness) = fixture();
++
++		// Mutation: flip a bit of the chip's committed table, so one instance no longer satisfies
++		// the chip's constraints. Nothing about main changes, so only the chip's sub-proof can
++		// catch this — which is the point of the test.
++		let table = &witness.tables[0];
++		let mut words = table.as_words().to_vec();
++		words[0] = Word(words[0].as_u64() ^ 1);
++		witness.tables[0] =
++			ValueTable::from_hidden_words(table.layout().clone(), table.log_instances(), words);
++
++		let proof = prove(&cs, &witness);
++
++		let verifier = VerifierM4::<StdHashSuite>::setup(&cs, LOG_INV_RATE).unwrap();
++		let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof);
++		assert!(
++			verifier
++				.verify(witness.main.inout(), &mut transcript)
++				.is_err(),
++			"a chip instance that breaks the chip's constraints must not verify"
++		);
++	}
++
++	#[test]
++	fn a_composite_proof_does_not_bind_the_message_a_statement_names() {
++		// A composite proof establishes two things: main's constraints hold, and every committed
++		// instance satisfies the chip it belongs to.
++		// It does not establish that an instance is the one a call asked for.
++		//
++		// This fixture makes the difference visible, because main constrains almost nothing:
++		//
++		//     main       : 1 linear constraint, 0 AND constraints, 4 chip calls
++		//     constraint : last state ^ final XOR constant ^ digest = 0
++		//     call i     : (state before word i, word i, state after word i)
++		//
++		// Main takes every state from a hint rather than computing it, so the message words reach
++		// the CRC through the calls alone and appear in no constraint at all.
++		let (c, cs, mut forged) = fixture();
++		let slot = |wire| c.circuit.main.circuit.witness_index(wire);
++
++		// Mutation: overwrite the message words, leaving every state and every instance alone.
++		//
++		//     statement   : the words of one message, the digest of another
++		//     instance #0 : holds the word that was absorbed
++		//     call #0     : passes the word that replaced it
++		for (&wire, &word) in iter::zip(&c.input, &OTHER_MESSAGE) {
++			forged.main[slot(wire)] = Word(word);
++		}
++
++		// The digest still belongs to the absorbed message, so the statement is now false.
++		assert_ne!(
++			forged.main[slot(c.output)],
++			Word(crc64_iso_reference(&OTHER_MESSAGE)),
++			"the restated statement must be false, or this test pins nothing"
++		);
++
++		// Walking call to instance catches it on the first word the two disagree on, which is the
++		// callee's second inout value: the message word it absorbs.
++		let err = forged.verify(&cs).unwrap_err();
++		assert!(
++			matches!(
++				err,
++				VerificationM4Error::CallMismatch {
++					chip_id: 0,
++					row: 0,
++					caller: None,
++					call_index: 0,
++					word: 1,
++					passed,
++					served,
++				} if passed == OTHER_MESSAGE[0] && served == MESSAGE[0]
++			),
++			"{err}"
++		);
++
++		assert_the_argument_accepts(&cs, &forged);
++	}
++
++	#[test]
++	fn a_composite_proof_does_not_bind_the_digest_a_statement_claims() {
++		// The register states are as free as the message words: main takes them from hints too, and
++		// the only constraint holding any of them is the output XOR on the last one.
++		//
++		//     last state ^ final XOR constant ^ digest = 0
++		//
++		// That is linear in both words, so shifting the two by one delta keeps it satisfied.
++		// The digest is therefore free to be anything at all, not merely another run's.
++		let (c, cs, mut forged) = fixture();
++		let slot = |wire| c.circuit.main.circuit.witness_index(wire);
++
++		// Mutation: shift the last state and the digest by the same delta.
++		// Every instance is left alone, so the only call that stops matching is the last one.
++		const DELTA: u64 = 0xdead_beef_dead_beef;
++		let honest_state = forged.main[slot(c.last_state)].as_u64();
++		let honest_digest = forged.main[slot(c.output)].as_u64();
++		forged.main[slot(c.last_state)] = Word(honest_state ^ DELTA);
++		forged.main[slot(c.output)] = Word(honest_digest ^ DELTA);
++
++		// The claimed digest is no longer the one the absorbed message hashes to.
++		assert_ne!(
++			forged.main[slot(c.output)],
++			Word(crc64_iso_reference(&MESSAGE)),
++			"the claimed digest must be false, or this test pins nothing"
++		);
++
++		// The last of the four calls is where it shows: its third inout value is the state the call
++		// asks for, and the instance serving it still holds the honest one.
++		let err = forged.verify(&cs).unwrap_err();
++		assert!(
++			matches!(
++				err,
++				VerificationM4Error::CallMismatch {
++					chip_id: 0,
++					row: 3,
++					caller: None,
++					call_index: 3,
++					word: 2,
++					passed,
++					served,
++				} if passed == honest_state ^ DELTA && served == honest_state
++			),
++			"{err}"
++		);
++
++		assert_the_argument_accepts(&cs, &forged);
++	}
++}
+diff --git a/crates/m4-prover/src/lib.rs b/crates/m4-prover/src/lib.rs
+index e8b3aae..c4793d4 100644
+--- a/crates/m4-prover/src/lib.rs
++++ b/crates/m4-prover/src/lib.rs
+@@ -1,23 +1,26 @@
+-// Copyright 2025 Irreducible Inc.
+-// Copyright 2026 The Binius Developers
+-
+-//! Prover for the data-parallel Binius64 M4 proof system.
+-//!
+-//! The witness it proves over is a [`ValueTable`](binius_core::ValueTable), which
+-//! [`binius_core`] defines and [`binius_frontend`] populates. This crate commits one and reduces
+-//! the constraint system over it.
+-
+-mod composite;
+-mod prove;
+-mod shift;
+-#[cfg(feature = "test-circuits")]
+-pub mod test_circuits;
+-#[cfg(test)]
+-mod test_utils;
+-mod value_table;
+-mod witness;
+-
+-pub use composite::{IOPProverM4, ProverM4};
+-pub use prove::{IOPProver, Prover};
+-pub use value_table::{commit_layout, pack_table};
+-pub use witness::OperandColumns;
++// Copyright 2025 Irreducible Inc.
++// Copyright 2026 The Binius Developers
++
++//! Prover for the data-parallel Binius64 M4 proof system.
++//!
++//! The witness it proves over is a [`ValueTable`](binius_core::ValueTable), which
++//! [`binius_core`] defines and [`binius_frontend`] populates. This crate commits one and reduces
++//! the constraint system over it.
++
++mod composite;
++mod prove;
++mod shift;
++#[cfg(feature = "test-circuits")]
++pub mod test_circuits;
++#[cfg(test)]
++mod test_utils;
++mod value_table;
++mod witness;
++
++pub use composite::{IOPProverM4, ProverM4};
++pub use prove::{IOPProver, Prover};
++pub use value_table::{commit_layout, pack_table};
++pub use witness::OperandColumns;
++
++pub mod zk_config;
++pub use zk_config::ZKProverM4;
+diff --git a/crates/m4-prover/src/prove.rs b/crates/m4-prover/src/prove.rs
+index 11352dd..94cc70f 100644
+--- a/crates/m4-prover/src/prove.rs
++++ b/crates/m4-prover/src/prove.rs
+@@ -13,7 +13,7 @@ use binius_hash_prover::ParallelHashSuite;
+ use binius_iop_prover::{basefold::compiler::BaseFoldProverCompiler, channel::IOPProverChannel};
+ use binius_m4_verifier::{IOPVerifier, Verifier};
+ use binius_math::{
+-	BinarySubspace,
++	BinarySubspace, FieldVec,
+ 	ntt::{NeighborsLastMultiThread, domain_context::GaoMateerPreExpanded},
+ };
+ use binius_prover::{
+@@ -95,12 +95,13 @@ impl IOPProver {
+ 	///
+ 	/// This is the core proving logic, independent of the specific IOP compilation strategy. For
+ 	/// most users, [`Prover::prove_chip`] is the simpler interface.
+-	pub fn prove_chip<P, Channel, A, Data>(
++	pub fn prove_chip_with_trace<P, Channel, A, Data>(
+ 		&self,
+ 		table: &ValueTable<Data>,
+ 		channel: &mut Channel,
+ 		alloc: &A,
+-	) where
++	) -> (Channel::Oracle, FieldVec<P, A>)
++	where
+ 		P: PackedField<Scalar = B128>,
+ 		Channel: IOPProverChannel<P, A>,
+ 		A: Allocator,
+@@ -270,7 +271,24 @@ impl IOPProver {
+ 
+ 		// Queue the trace opening against the ring-switch's transparent multilinear.
+ 		// The final call runs the single combined FRI opening and writes it to the transcript.
++		let trace_oracle_out = trace_oracle.clone();
+ 		channel.prove_oracle_relation(trace_oracle, rs_eq_ind, sumcheck_claim);
++		(trace_oracle_out, trace_packed)
++	}
++
++	/// Proves the batch, discarding the trace oracle handle and packed trace buffer.
++	pub fn prove_chip<P, Channel, A, Data>(
++		&self,
++		table: &ValueTable<Data>,
++		channel: &mut Channel,
++		alloc: &A,
++	) where
++		P: PackedField<Scalar = B128>,
++		Channel: IOPProverChannel<P, A>,
++		A: Allocator,
++		Data: Deref<Target = [Word]>,
++	{
++		let _ = self.prove_chip_with_trace::<P, Channel, A, Data>(table, channel, alloc);
+ 	}
+ }
+ 
+diff --git a/crates/m4-prover/src/zk_config.rs b/crates/m4-prover/src/zk_config.rs
+new file mode 100644
+index 0000000..982f085
+--- /dev/null
++++ b/crates/m4-prover/src/zk_config.rs
+@@ -0,0 +1,122 @@
++// Copyright 2026 The Binius Developers
++
++//! Zero-knowledge proving for the composite M4 proof system.
++//!
++//! Mirrors `binius_prover::zk_config::ZKProver` for `IOPProverM4`: the M4 sub-proofs (main
++//! chip + chip batches) run on a ZK BaseFold channel wrapped by a Spartan replay channel.
++
++use std::{marker::PhantomData, sync::Arc};
++
++use binius_compute::BufferPool;
++use binius_core::constraint_system::m4::WitnessM4;
++use binius_field::{Ghash128b as B128, PackedField};
++use binius_hash_prover::ParallelHashSuite;
++use binius_iop_prover::basefold::compiler::BaseFoldProverCompiler;
++use binius_ip::channel::WordIPVerifierChannel;
++use binius_m4_verifier::{IOPVerifierM4, zk_config::ZKVerifierM4};
++use binius_math::ntt::{NeighborsLastMultiThread, domain_context::GaoMateerPreExpanded};
++use binius_spartan_frontend::constraint_system::WitnessLayout;
++use binius_spartan_prover::wrapper::{ReplayChannel, ZKWrappedProverChannel};
++use binius_transcript::{ProverTranscript, fiat_shamir::Challenger};
++use binius_utils::SerializeBytes;
++use digest::Output;
++pub use rand;
++use rand::CryptoRng;
++
++use crate::IOPProverM4;
++
++type ProverNTT<F> = NeighborsLastMultiThread<GaoMateerPreExpanded<F>>;
++
++/// Zero-knowledge prover for a composite M4 constraint system.
++pub struct ZKProverM4<P, H>
++where
++	P: PackedField<Scalar = B128>,
++	H: ParallelHashSuite,
++{
++	inner_iop_prover: IOPProverM4,
++	inner_iop_verifier: IOPVerifierM4,
++	outer_iop_prover: binius_spartan_prover::IOPProver<B128>,
++	outer_layout: Arc<WitnessLayout<B128>>,
++	basefold_compiler: BaseFoldProverCompiler<P, ProverNTT<B128>>,
++	pool: BufferPool,
++	_hash_marker: PhantomData<H>,
++}
++
++impl<P, H> ZKProverM4<P, H>
++where
++	P: PackedField<Scalar = B128>,
++	H: ParallelHashSuite,
++	Output<H::LeafHash>: SerializeBytes,
++{
++	/// Constructs a ZK prover from an M4 ZK verifier.
++	pub fn setup(zk_verifier: &ZKVerifierM4<H>) -> Self {
++		let inner_iop_verifier = zk_verifier.inner_iop_verifier().clone();
++		let inner_iop_prover = IOPProverM4::new(&inner_iop_verifier);
++
++		let outer_cs = zk_verifier.outer_iop_verifier().constraint_system().clone();
++		let outer_layout = zk_verifier.outer_layout_arc();
++		let outer_iop_prover = binius_spartan_prover::IOPProver::new(outer_cs);
++
++		let log_domain_size = zk_verifier.basefold_compiler().max_log_domain_size();
++		let domain_context = GaoMateerPreExpanded::generate(log_domain_size);
++		let log_num_shares = binius_utils::rayon::current_num_threads().ilog2() as usize;
++		let ntt = NeighborsLastMultiThread::new(domain_context, log_num_shares);
++		let basefold_compiler =
++			BaseFoldProverCompiler::from_verifier_compiler(zk_verifier.basefold_compiler(), ntt);
++
++		Self {
++			inner_iop_prover,
++			inner_iop_verifier,
++			outer_iop_prover,
++			outer_layout,
++			basefold_compiler,
++			pool: BufferPool::new(),
++			_hash_marker: PhantomData,
++		}
++	}
++
++	/// Generates a zero-knowledge proof for an M4 witness.
++	pub fn prove<Challenger_: Challenger>(
++		&self,
++		witness: &WitnessM4,
++		mut rng: impl CryptoRng,
++		transcript: &mut ProverTranscript<Challenger_>,
++	) -> Result<(), Error> {
++		let inout_words = witness.main.inout();
++		let alloc = &self.pool;
++
++		let basefold_channel = self
++			.basefold_compiler
++			.create_channel_from_transcript::<H, Challenger_, _, _>(transcript, &mut rng, alloc);
++		let mut wrapped_channel = ZKWrappedProverChannel::new(
++			basefold_channel,
++			&self.outer_iop_prover,
++			Arc::clone(&self.outer_layout),
++			&alloc,
++			&mut rng,
++			{
++				let inner_iop_verifier = &self.inner_iop_verifier;
++				move |replay_channel: &mut ReplayChannel<B128>| {
++					let inout = replay_channel.observe_words(inout_words);
++					let _ = inner_iop_verifier
++						.verify(&inout, replay_channel)
++						.expect("M4 replay verification should not fail");
++				}
++			},
++		);
++
++		self.inner_iop_prover
++			.prove::<P, _, _>(witness, &mut wrapped_channel, &alloc)?;
++
++		wrapped_channel.finish(rng)?;
++		Ok(())
++	}
++}
++
++#[derive(Debug, thiserror::Error)]
++pub enum Error {
++	#[error("inner proving error: {0}")]
++	InnerProving(#[from] binius_prover::Error),
++	#[error("outer proving error: {0}")]
++	OuterProving(#[from] binius_spartan_prover::Error),
++}
+diff --git a/crates/m4-verifier/Cargo.toml b/crates/m4-verifier/Cargo.toml
+index babd12f..c62d7a1 100644
+--- a/crates/m4-verifier/Cargo.toml
++++ b/crates/m4-verifier/Cargo.toml
+@@ -1,25 +1,28 @@
+-[package]
+-name = "binius-m4-verifier"
+-version.workspace = true
+-edition.workspace = true
+-authors.workspace = true
+-
+-[lints]
+-workspace = true
+-
+-[dependencies]
+-binius-core = { path = "../core" }
+-binius-field = { path = "../field" }
+-binius-hash = { path = "../hash" }
+-binius-iop = { path = "../iop" }
+-binius-ip = { path = "../ip" }
+-binius-math = { path = "../math" }
+-binius-transcript = { path = "../transcript" }
+-binius-utils = { path = "../utils" }
+-binius-verifier = { path = "../verifier" }
+-digest.workspace = true
+-
+-[dev-dependencies]
+-# Building a composite constraint system by hand is impractical, so the tests build one with the
+-# circuit frontend. It depends only on `binius-core`, so this adds no cycle.
+-binius-frontend = { path = "../frontend" }
++[package]
++name = "binius-m4-verifier"
++version.workspace = true
++edition.workspace = true
++authors.workspace = true
++
++[lints]
++workspace = true
++
++[dependencies]
++binius-core = { path = "../core" }
++binius-field = { path = "../field" }
++binius-hash = { path = "../hash" }
++binius-iop = { path = "../iop" }
++binius-ip = { path = "../ip" }
++binius-math = { path = "../math" }
++binius-spartan-frontend = { path = "../spartan-frontend" }
++binius-spartan-verifier = { path = "../spartan-verifier" }
++binius-transcript = { path = "../transcript" }
++binius-utils = { path = "../utils" }
++binius-verifier = { path = "../verifier" }
++digest.workspace = true
++thiserror.workspace = true
++
++[dev-dependencies]
++# Building a composite constraint system by hand is impractical, so the tests build one with the
++# circuit frontend. It depends only on `binius-core`, so this adds no cycle.
++binius-frontend = { path = "../frontend" }
+diff --git a/crates/m4-verifier/src/composite.rs b/crates/m4-verifier/src/composite.rs
+index dff19b4..290f3b1 100644
+--- a/crates/m4-verifier/src/composite.rs
++++ b/crates/m4-verifier/src/composite.rs
+@@ -1,386 +1,533 @@
+-// Copyright 2026 The Binius Developers
+-
+-//! Verifying a whole [`ConstraintSystemM4`]: the main chip and every numbered chip.
+-
+-use std::{iter, marker::PhantomData};
+-
+-use binius_core::{
+-	Word,
+-	constraint_system::{InoutSegment, m4::ConstraintSystemM4},
+-};
+-use binius_field::FieldOps;
+-use binius_hash::HashSuite;
+-use binius_iop::{
+-	basefold::compiler::BaseFoldVerifierCompiler,
+-	channel::{IOPVerifierChannel, OracleSchedule},
+-	fri::{MinProofSizeStrategy, calculate_n_test_queries},
+-};
+-use binius_ip::channel::WordIPVerifierChannel;
+-use binius_transcript::{VerifierTranscript, fiat_shamir::Challenger};
+-use binius_utils::{DeserializeBytes, checked_arithmetics::log2_ceil_usize};
+-use binius_verifier::{Error, SECURITY_BITS, config::B128, protocols::shift::WiringEvalClaim};
+-use digest::Output;
+-
+-use crate::{
+-	commit::BatchCommitLayout,
+-	verify::{IOPVerifier, Scheme},
+-};
+-
+-/// IOP verifier for a composite M4 system.
+-///
+-/// The main chip runs once, so it is verified by the Binius64 verifier: its inout values are the
+-/// statement, known to the verifier and not committed. Each numbered chip runs once per call that
+-/// reaches it, so it is verified by this crate's data-parallel [`IOPVerifier`] over a batch of
+-/// instances, with its inout values committed alongside the private ones.
+-///
+-/// The sub-proofs share one channel, and so one Fiat-Shamir transcript and one combined FRI
+-/// opening. They are otherwise independent: no claim crosses between them.
+-///
+-/// ## What a composite proof does not prove
+-///
+-/// Chip calls are unconstrained. A proof therefore establishes that main's constraints hold and
+-/// that each chip's constraints hold on its own committed instances — it does *not* establish that
+-/// the instances are the ones main's calls asked for, nor that they were called at all.
+-/// [`ConstraintSystemM4::verify`] checks strictly more than this argument does. Constraining chip
+-/// calls is future work.
+-#[derive(Debug, Clone)]
+-pub struct IOPVerifierM4 {
+-	/// The verifier for the main chip, which runs once.
+-	main: binius_verifier::IOPVerifier,
+-	/// The verifier for each numbered chip's batch of instances, indexed by chip ID.
+-	chips: Vec<IOPVerifier>,
+-}
+-
+-impl IOPVerifierM4 {
+-	/// Builds the sub-verifiers for a validated composite system.
+-	///
+-	/// A chip's instance count is not carried by the system: it is derived from the chip's active
+-	/// count, rounded up to a power of two. Witness generation derives it the same way, which is
+-	/// what holds the committed batch and the oracle to one size.
+-	pub fn new(cs: &ConstraintSystemM4) -> Self {
+-		// The main chip's inout values are the statement, so its public segment spans the
+-		// constants and the inout values both.
+-		let main = binius_verifier::IOPVerifier::new(
+-			cs.main.cs.clone(),
+-			cs.main.cs.log_public_words(InoutSegment::Public),
+-		);
+-
+-		let chips = cs
+-			.chips
+-			.iter()
+-			.map(|(chip, n_active)| {
+-				let log_instances = log2_ceil_usize(*n_active);
+-				let layout = BatchCommitLayout::for_constraint_system(&chip.cs, log_instances);
+-				IOPVerifier::new(chip.cs.clone(), layout)
+-			})
+-			.collect();
+-
+-		Self { main, chips }
+-	}
+-
+-	/// The verifier for the main chip.
+-	pub const fn main(&self) -> &binius_verifier::IOPVerifier {
+-		&self.main
+-	}
+-
+-	/// The verifiers for the numbered chips, indexed by chip ID.
+-	pub fn chips(&self) -> &[IOPVerifier] {
+-		&self.chips
+-	}
+-
+-	/// Returns the oracles the prover commits to over the whole system, grouped into rounds.
+-	///
+-	/// Each sub-verifier derives its own schedule by replaying its verification against an
+-	/// [`OracleSetupChannel`](binius_iop::channel::oracle_setup::OracleSetupChannel), so no list is
+-	/// hand-maintained. Concatenating their rounds in the order [`Self::verify`] runs the
+-	/// sub-proofs gives the sequence one composite proof commits. A round never spans two
+-	/// sub-proofs, which at worst commits one more round oracle than a single replay would.
+-	///
+-	/// The schedules come from the sub-verifiers rather than from one replay of [`Self::verify`]
+-	/// because a replay stops at the first sub-proof that errors, and the Binius64 verifier's own
+-	/// replay tolerates such an error rather than reporting it. Composing the replays would
+-	/// therefore silently truncate the list, and the FRI parameters derived from it would be sized
+-	/// for only part of the system.
+-	///
+-	/// A composite proof is transparent, so no oracle is masked.
+-	pub fn oracle_schedule(&self) -> OracleSchedule {
+-		let schedules = iter::once(self.main.oracle_schedule(false))
+-			.chain(self.chips.iter().map(IOPVerifier::oracle_schedule))
+-			.collect::<Vec<_>>();
+-		OracleSchedule::from_rounds(
+-			schedules
+-				.iter()
+-				.flat_map(|schedule| schedule.rounds().map(|round| round.iter().copied())),
+-		)
+-	}
+-
+-	/// Verifies one composite proof using an IOP channel.
+-	///
+-	/// The sub-proofs run on one channel in one fixed order — the main chip, then the chips in ID
+-	/// order — which the prover must match exactly, since one channel is one Fiat-Shamir
+-	/// transcript. It is the order [`ConstraintSystemM4::verify`] and witness generation walk the
+-	/// system in.
+-	///
+-	/// `inout` is the main chip's statement as the channel carries it, which is what
+-	/// [`WordIPVerifierChannel::observe_words`] returns. The chips have no statement: their inout
+-	/// values are committed.
+-	///
+-	/// Each sub-proof leaves a wiring claim against its own constraint system. They come back in
+-	/// sub-proof order, main chip first, for the caller to discharge.
+-	///
+-	/// # Errors
+-	///
+-	/// Returns an error if any sub-proof fails.
+-	pub fn verify<Channel>(
+-		&self,
+-		inout: &[Channel::Word],
+-		channel: &mut Channel,
+-	) -> Result<Vec<WiringEvalClaim<'_, Channel::Elem>>, Error>
+-	where
+-		Channel: IOPVerifierChannel<B128> + WordIPVerifierChannel<B128>,
+-		Channel::Elem: FieldOps<Scalar = B128> + From<B128>,
+-	{
+-		let mut claims = vec![self.main.verify(inout, channel)?];
+-		for chip in &self.chips {
+-			claims.push(chip.verify_chip(channel)?);
+-		}
+-		Ok(claims)
+-	}
+-}
+-
+-/// Verifies a proof of a composite M4 system.
+-///
+-/// One-time setup fixes the sub-verifiers and the FRI parameters; a later verification checks one
+-/// proof against them. The prover is built from this verifier, so both sides share one set of FRI
+-/// parameters.
+-///
+-/// See [`IOPVerifierM4`] for what a composite proof does and does not establish.
+-///
+-/// `H` is the hash suite the Merkle commitments and the transcript channel use. One composite
+-/// proof commits every sub-system on one channel, so one suite covers the whole system.
+-pub struct VerifierM4<H: HashSuite> {
+-	/// The IOP verifier, holding the sub-verifier for every sub-system.
+-	iop_verifier: IOPVerifierM4,
+-	/// The precomputed BaseFold verifier, holding the FRI parameters.
+-	iop_compiler: BaseFoldVerifierCompiler<B128>,
+-	/// The verifier creates its Merkle transcript channels with the hash suite `H`.
+-	_hash_marker: PhantomData<H>,
+-}
+-
+-impl<H> VerifierM4<H>
+-where
+-	H: HashSuite,
+-	Output<H::LeafHash>: DeserializeBytes,
+-{
+-	/// Builds the verifier for a composite system at the given code rate.
+-	///
+-	/// # Arguments
+-	///
+-	/// - `cs`: the composite constraint system.
+-	/// - `log_inv_rate`: base-2 logarithm of the inverse Reed-Solomon rate.
+-	///
+-	/// # Errors
+-	///
+-	/// Returns an error if the constraint system is invalid.
+-	pub fn setup(cs: &ConstraintSystemM4, log_inv_rate: usize) -> Result<Self, Error> {
+-		cs.validate()?;
+-
+-		let iop_verifier = IOPVerifierM4::new(cs);
+-
+-		// One channel commits every sub-system's oracles into one codeword, and sizing that
+-		// codeword is the compiler's job: it batches the specs over all of them. So nothing here
+-		// needs to know which sub-system commits the longest oracle.
+-		let oracle_schedule = iop_verifier.oracle_schedule();
+-
+-		// The query count is fixed by the rate and the soundness target.
+-		let n_test_queries = calculate_n_test_queries(SECURITY_BITS, log_inv_rate);
+-
+-		let iop_compiler = BaseFoldVerifierCompiler::new(
+-			&Scheme::<H>::new(),
+-			oracle_schedule,
+-			log_inv_rate,
+-			n_test_queries,
+-			&MinProofSizeStrategy,
+-		);
+-
+-		Ok(Self {
+-			iop_verifier,
+-			iop_compiler,
+-			_hash_marker: PhantomData,
+-		})
+-	}
+-
+-	/// Returns a reference to the IOP verifier.
+-	///
+-	/// The prover clones this to build its matching `IOPProverM4`.
+-	pub const fn iop_verifier(&self) -> &IOPVerifierM4 {
+-		&self.iop_verifier
+-	}
+-
+-	/// The precomputed BaseFold verifier compiler.
+-	///
+-	/// The prover reuses it so both sides share one set of FRI parameters.
+-	pub const fn iop_compiler(&self) -> &BaseFoldVerifierCompiler<B128> {
+-		&self.iop_compiler
+-	}
+-
+-	/// Verifies one composite proof against the main chip's statement.
+-	///
+-	/// Creates the IOP channel from the transcript, observes the statement, delegates to
+-	/// [`IOPVerifierM4::verify`], then finishes the channel with the combined FRI opening.
+-	///
+-	/// The observation is this wrapper's step because it is the one place the protocol handles
+-	/// concrete words; what it returns is what the IOP verifies against.
+-	///
+-	/// # Errors
+-	///
+-	/// Returns an error if any sub-proof or the combined opening fails.
+-	pub fn verify<Challenger_>(
+-		&self,
+-		inout: &[Word],
+-		transcript: &mut VerifierTranscript<Challenger_>,
+-	) -> Result<(), Error>
+-	where
+-		Challenger_: Challenger,
+-	{
+-		let mut channel = self
+-			.iop_compiler
+-			.create_channel_from_transcript::<H, Challenger_, _>(transcript);
+-		let inout = channel.observe_words(inout);
+-		for claim in self.iop_verifier.verify(&inout, &mut channel)? {
+-			claim.check_native()?;
+-		}
+-		channel.finish()?;
+-
+-		Ok(())
+-	}
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-	use binius_frontend::{CircuitBuilder, CircuitM4, Wire, hints::Hint};
+-	use binius_hash::StdHashSuite;
+-
+-	use super::*;
+-
+-	/// The number of rounds the chip's mixing loop runs, which is what makes it much larger than
+-	/// the main chip that calls it.
+-	const N_ROUNDS: u32 = 64;
+-
+-	/// Mixes two words into one, in the same rounds the chip's gates run.
+-	fn mix(a: u64, b: u64) -> u64 {
+-		(0..N_ROUNDS).fold(a, |acc, i| acc.rotate_left(1) ^ (b >> i))
+-	}
+-
+-	/// The mixed word, which main takes on trust and the chip call constrains.
+-	struct Mix;
+-
+-	impl Hint for Mix {
+-		const NAME: &'static str = "mix";
+-
+-		fn shape(&self, _dimensions: &[usize]) -> (usize, usize) {
+-			(2, 1)
+-		}
+-
+-		fn execute(&self, _dimensions: &[usize], inputs: &[Word], outputs: &mut [Word]) {
+-			outputs[0] = Word(mix(inputs[0].as_u64(), inputs[1].as_u64()));
+-		}
+-	}
+-
+-	/// A chip mixing two inout words into a third, promoted one.
+-	fn mix_chip() -> CircuitM4 {
+-		let builder = CircuitBuilder::new();
+-		let a = builder.add_inout();
+-		let b = builder.add_inout();
+-		let mut acc = a;
+-		for i in 0..N_ROUNDS {
+-			acc = builder.bxor(builder.rotl(acc, 1), builder.shr(b, i));
+-		}
+-		builder.mark_inout(acc);
+-		builder.build_m4()
+-	}
+-
+-	/// A composite system whose main chip is far smaller than the chip it calls.
+-	///
+-	/// Main computes nothing: it takes each mixed word from a hint and calls the chip to constrain
+-	/// it. That asymmetry is the point — the two sub-systems commit oracles of different sizes, so
+-	/// a setup that sized the code off either one alone would be visibly wrong.
+-	fn composite_system(n_calls: usize) -> ConstraintSystemM4 {
+-		let builder = CircuitBuilder::new();
+-		let chip = builder.add_chip(mix_chip());
+-
+-		let inputs: Vec<Wire> = (0..n_calls).map(|_| builder.add_inout()).collect();
+-		let mut acc = builder.add_constant_64(1);
+-		for &word in &inputs {
+-			let next = builder.call_hint(Mix, &[], &[acc, word])[0];
+-			builder.call_chip(chip, &[acc, word, next]);
+-			acc = next;
+-		}
+-		builder.mark_inout(acc);
+-
+-		builder.build_m4().to_constraint_system()
+-	}
+-
+-	#[test]
+-	fn setup_covers_every_sub_system() {
+-		let cs = composite_system(4);
+-		let verifier = VerifierM4::<StdHashSuite>::setup(&cs, 1).unwrap();
+-		let iop_verifier = verifier.iop_verifier();
+-
+-		// One sub-verifier per chip, alongside main's.
+-		assert_eq!(iop_verifier.chips().len(), cs.chips.len());
+-
+-		// Four calls reach the one chip, so its batch holds four instances.
+-		assert_eq!(iop_verifier.chips()[0].layout().log_instances, 2);
+-
+-		// The composite list is main's specs followed by each chip's, so nothing is dropped or
+-		// duplicated.
+-		let expected = iop_verifier.main().oracle_schedule(false).specs().len()
+-			+ iop_verifier
+-				.chips()
+-				.iter()
+-				.map(|chip| chip.oracle_schedule().specs().len())
+-				.sum::<usize>();
+-		assert_eq!(iop_verifier.oracle_schedule().specs().len(), expected);
+-	}
+-
+-	#[test]
+-	fn the_code_holds_every_sub_system() {
+-		let log_inv_rate = 1;
+-		let cs = composite_system(4);
+-		let verifier = VerifierM4::<StdHashSuite>::setup(&cs, log_inv_rate).unwrap();
+-
+-		// The codeword encodes every oracle, so it is at least the encoding of the longest one. A
+-		// setup that had handed the compiler one sub-system's specs would fall short of this.
+-		let schedule = verifier.iop_verifier().oracle_schedule();
+-		let log_max_msg_len = schedule
+-			.specs()
+-			.iter()
+-			.map(|spec| spec.log_msg_len())
+-			.max()
+-			.unwrap();
+-		assert!(verifier.iop_compiler().fri_params().log_len() >= log_max_msg_len + log_inv_rate);
+-
+-		// The fixture is only worth having if its sub-systems really do differ in size; otherwise
+-		// the assertion above would hold however the code was sized.
+-		let main_msg_len = verifier
+-			.iop_verifier()
+-			.main()
+-			.oracle_schedule(false)
+-			.specs()[0]
+-			.log_msg_len();
+-		let chip_msg_len =
+-			verifier.iop_verifier().chips()[0].oracle_schedule().specs()[0].log_msg_len();
+-		assert_ne!(main_msg_len, chip_msg_len);
+-	}
+-
+-	#[test]
+-	fn setup_rejects_an_invalid_system() {
+-		let mut cs = composite_system(4);
+-
+-		// Mutation: drop the chip main calls, leaving every call naming a chip that is not there.
+-		cs.chips.clear();
+-
+-		assert!(VerifierM4::<StdHashSuite>::setup(&cs, 1).is_err());
+-	}
+-}
++// Copyright 2026 The Binius Developers
++
++//! Verifying a whole [`ConstraintSystemM4`]: the main chip and every numbered chip.
++
++use std::{iter, marker::PhantomData};
++
++use binius_core::{
++	Word,
++	constraint_system::{InoutSegment, m4::ConstraintSystemM4},
++};
++use binius_field::{Field, FieldOps};
++use binius_hash::HashSuite;
++use binius_iop::{
++	basefold::compiler::BaseFoldVerifierCompiler,
++	channel::{IOPVerifierChannel, OracleSchedule, TransparentEvalFn},
++	fri::{MinProofSizeStrategy, calculate_n_test_queries},
++};
++use binius_ip::channel::WordIPVerifierChannel;
++use binius_transcript::{VerifierTranscript, fiat_shamir::Challenger};
++use binius_utils::{DeserializeBytes, checked_arithmetics::log2_ceil_usize};
++use binius_verifier::{Error, SECURITY_BITS, config::B128, protocols::shift::WiringEvalClaim};
++use digest::Output;
++
++use crate::{
++	commit::BatchCommitLayout,
++	verify::{IOPVerifier, Scheme},
++};
++
++/// IOP verifier for a composite M4 system.
++///
++/// The main chip runs once, so it is verified by the Binius64 verifier: its inout values are the
++/// statement, known to the verifier and not committed. Each numbered chip runs once per call that
++/// reaches it, so it is verified by this crate's data-parallel [`IOPVerifier`] over a batch of
++/// instances, with its inout values committed alongside the private ones.
++///
++/// The sub-proofs share one channel, and so one Fiat-Shamir transcript and one combined FRI
++/// opening. They are otherwise independent: no claim crosses between them.
++///
++/// ## What a composite proof does not prove
++///
++/// Chip calls are unconstrained. A proof therefore establishes that main's constraints hold and
++/// that each chip's constraints hold on its own committed instances — it does *not* establish that
++/// the instances are the ones main's calls asked for, nor that they were called at all.
++/// [`ConstraintSystemM4::verify`] checks strictly more than this argument does. Constraining chip
++/// calls is future work.
++#[derive(Debug, Clone)]
++pub struct IOPVerifierM4 {
++	/// The verifier for the main chip, which runs once.
++	main: binius_verifier::IOPVerifier,
++	/// The verifier for each numbered chip's batch of instances, indexed by chip ID.
++	chips: Vec<IOPVerifier>,
++	/// The number of active instances of each chip (that is, how many calls reach it).
++	chip_n_actives: Vec<usize>,
++}
++
++impl IOPVerifierM4 {
++	/// Builds the sub-verifiers for a validated composite system.
++	///
++	/// A chip's instance count is not carried by the system: it is derived from the chip's active
++	/// count, rounded up to a power of two. Witness generation derives it the same way, which is
++	/// what holds the committed batch and the oracle to one size.
++	pub fn new(cs: &ConstraintSystemM4) -> Self {
++		// The main chip's inout values are the statement, so its public segment spans the
++		// constants and the inout values both.
++		let main = binius_verifier::IOPVerifier::new(
++			cs.main.cs.clone(),
++			cs.main.cs.log_public_words(InoutSegment::Public),
++		);
++
++		let chip_n_actives: Vec<usize> = cs.chips.iter().map(|(_, n_active)| *n_active).collect();
++		let chips = cs
++			.chips
++			.iter()
++			.map(|(chip, n_active)| {
++				let log_instances = log2_ceil_usize(*n_active);
++				let layout = BatchCommitLayout::for_constraint_system(&chip.cs, log_instances);
++				IOPVerifier::new(chip.cs.clone(), layout)
++			})
++			.collect();
++
++		Self {
++			main,
++			chips,
++			chip_n_actives,
++		}
++	}
++
++	/// The number of active instances of each numbered chip.
++	pub fn chip_n_actives(&self) -> &[usize] {
++		&self.chip_n_actives
++	}
++
++	/// The verifier for the main chip.
++	pub const fn main(&self) -> &binius_verifier::IOPVerifier {
++		&self.main
++	}
++
++	/// The verifiers for the numbered chips, indexed by chip ID.
++	pub fn chips(&self) -> &[IOPVerifier] {
++		&self.chips
++	}
++
++	/// Returns the oracles the prover commits to over the whole system, grouped into rounds.
++	///
++	/// Each sub-verifier derives its own schedule by replaying its verification against an
++	/// [`OracleSetupChannel`](binius_iop::channel::oracle_setup::OracleSetupChannel), so no list is
++	/// hand-maintained. Concatenating their rounds in the order [`Self::verify`] runs the
++	/// sub-proofs gives the sequence one composite proof commits. A round never spans two
++	/// sub-proofs, which at worst commits one more round oracle than a single replay would.
++	///
++	/// The schedules come from the sub-verifiers rather than from one replay of [`Self::verify`]
++	/// because a replay stops at the first sub-proof that errors, and the Binius64 verifier's own
++	/// replay tolerates such an error rather than reporting it. Composing the replays would
++	/// therefore silently truncate the list, and the FRI parameters derived from it would be sized
++	/// for only part of the system.
++	///
++	/// A composite proof is transparent, so no oracle is masked.
++	pub fn oracle_schedule(&self) -> OracleSchedule {
++		let schedules = iter::once(self.main.oracle_schedule(false))
++			.chain(self.chips.iter().map(IOPVerifier::oracle_schedule))
++			.collect::<Vec<_>>();
++		OracleSchedule::from_rounds(
++			schedules
++				.iter()
++				.flat_map(|schedule| schedule.rounds().map(|round| round.iter().copied())),
++		)
++	}
++
++	/// Verifies one composite proof using an IOP channel.
++	///
++	/// The sub-proofs run on one channel in one fixed order — the main chip, then the chips in ID
++	/// order — which the prover must match exactly, since one channel is one Fiat-Shamir
++	/// transcript. It is the order [`ConstraintSystemM4::verify`] and witness generation walk the
++	/// system in.
++	///
++	/// `inout` is the main chip's statement as the channel carries it, which is what
++	/// [`WordIPVerifierChannel::observe_words`] returns. The chips have no statement: their inout
++	/// values are committed.
++	///
++	/// Each sub-proof leaves a wiring claim against its own constraint system. They come back in
++	/// sub-proof order, main chip first, for the caller to discharge.
++	///
++	/// # Errors
++	///
++	/// Returns an error if any sub-proof fails.
++	pub fn verify<Channel>(
++		&self,
++		inout: &[Channel::Word],
++		channel: &mut Channel,
++	) -> Result<Vec<WiringEvalClaim<'_, Channel::Elem>>, Error>
++	where
++		Channel: IOPVerifierChannel<B128> + WordIPVerifierChannel<B128>,
++		Channel::Elem: FieldOps<Scalar = B128> + From<B128>,
++	{
++		let (main_claim, main_oracle) = self.main.verify_with_trace(inout, channel)?;
++		let mut claims = vec![main_claim];
++		let mut chip_oracles = Vec::with_capacity(self.chips.len());
++		for chip in &self.chips {
++			let (claim, oracle) = chip.verify_chip_with_trace(channel)?;
++			claims.push(claim);
++			chip_oracles.push(oracle);
++		}
++		self.verify_chip_links(main_oracle, &chip_oracles, channel)?;
++		Ok(claims)
++	}
++
++	/// The main-chip private-word offset of each chip's link segment, when the linkage applies.
++	///
++	/// # Layout contract
++	///
++	/// The linkage check assumes the main circuit places, at the **end** of its private
++	/// segment, one link segment per chip in chip-id order. For chip `k` the segment has
++	/// `n_inout_k << log_instances_k` private words, laid out wire-major with the instance index
++	/// low — exactly the word order in which the chip's committed hidden segment stores its
++	/// inout rows (the chip's hidden segment is its inout rows followed by its private rows,
++	/// instance low). Only the inout rows of the chip are linked; its own private rows are not.
++	///
++	/// With that contract the words of a main link segment and the words of the chip's inout
++	/// segment are the same sequence, so the check reduces to equality of the two selected
++	/// element ranges. Instance padding is handled by the circuit: a padding instance repeats
++	/// the last active call's arguments — the same convention witness generation uses — so the
++	/// link segment covers all `2^log_instances` instances without a mask.
++	///
++	/// Returns `None` (leaving the proof unlinked, as upstream did) when the constraint system
++	/// does not follow the contract or when `CHIP_LINK=0` disables the check.
++	fn chip_link_segments(&self) -> Option<(usize, Vec<(usize, usize)>)> {
++		if std::env::var("CHIP_LINK").ok().as_deref() == Some("0") {
++			return None;
++		}
++		let main_cs = self.main.constraint_system();
++		let mut total = 0usize;
++		let mut segments = Vec::with_capacity(self.chips.len());
++		for (k, chip) in self.chips.iter().enumerate() {
++			let chip_cs = chip.constraint_system();
++			let n_active = *self.chip_n_actives.get(k)?;
++			if n_active == 0 || chip_cs.n_inout == 0 {
++				return None;
++			}
++			let log_instances = log2_ceil_usize(n_active);
++			// The relation compares whole 128-bit elements. With a single instance an odd inout
++			// word count would pair the last inout word with the first private word in one
++			// element, so such a layout is not linkable by this check.
++			if log_instances == 0 && chip_cs.n_inout % 2 != 0 {
++				return None;
++			}
++			let len = chip_cs.n_inout << log_instances;
++			segments.push((total, len));
++			total = total.checked_add(len)?;
++		}
++		if total == 0 || main_cs.n_private < total || (main_cs.n_private - total) % 2 != 0 {
++			return None;
++		}
++		let start_word = main_cs.n_private - total;
++		Some((start_word, segments))
++	}
++
++	fn verify_chip_links<Channel>(
++		&self,
++		main_oracle: Channel::Oracle,
++		chip_oracles: &[Channel::Oracle],
++		channel: &mut Channel,
++	) -> Result<(), Error>
++	where
++		Channel: IOPVerifierChannel<B128> + WordIPVerifierChannel<B128>,
++		Channel::Elem: FieldOps<Scalar = B128> + From<B128>,
++	{
++		let Some((start_word, segments)) = self.chip_link_segments() else {
++			return Ok(());
++		};
++		let main_log = self.main.log_witness_elems();
++		for (k, (seg_word, len)) in segments.iter().enumerate() {
++			let first = (start_word + seg_word) / 2;
++			let n_elems = len / 2;
++			let chip_log = self.chips[k].layout().log_witness_elems;
++			assert!(first + n_elems <= 1 << main_log);
++			assert!(n_elems <= 1 << chip_log);
++
++			// Random linear combination: sample one challenge α and weight the j-th selected
++			// element by α^j. The relation then checks Σ_j α^j (main[first + j] + chip[j]) = 0,
++			// which is a Schwartz-Zippel test of the per-element equalities rather than a bare
++			// XOR sum (a fixed indicator would only bind the sum of all selected elements and
++			// would accept, e.g., permuted chip instances).
++			let alpha: Channel::Elem = channel.sample();
++
++			let t_main: TransparentEvalFn<Channel::Elem> = {
++				let alpha = alpha.clone();
++				Box::new(move |point: &[Channel::Elem]| {
++					weighted_eq_sum(point, first, n_elems, alpha.clone())
++				})
++			};
++			let t_chip: TransparentEvalFn<Channel::Elem> = {
++				let alpha = alpha.clone();
++				Box::new(move |point: &[Channel::Elem]| {
++					weighted_eq_sum(point, 0, n_elems, alpha.clone())
++				})
++			};
++			let zero = Channel::Elem::from(B128::ZERO);
++			channel.verify_multi_oracle_relation(
++				[
++					(main_oracle.clone(), t_main),
++					(chip_oracles[k].clone(), t_chip),
++				],
++				zero,
++			)?;
++		}
++		Ok(())
++	}
++}
++
++
++/// Evaluates the transparent polynomial whose coefficient on element index `first + j` is
++/// `alpha^j` (for `j in 0..count`) and `0` elsewhere, at the multilinear point `point`.
++///
++/// This is the verifier-side counterpart of the prover's weighted indicator buffer: the weights
++/// form a random linear combination (via Fiat-Shamir `alpha`) of the selected elements, so the
++/// batched sumcheck tests each per-element equality (Schwartz-Zippel) rather than just their sum.
++fn weighted_eq_sum<F: FieldOps>(point: &[F], first: usize, count: usize, alpha: F) -> F {
++	let log_len = point.len();
++	let mut w = F::one();
++	let mut acc = F::zero();
++	for j in 0..count {
++		let idx = first + j;
++		let mut term = w.clone();
++		for bit in 0..log_len {
++			let p = point[bit].clone();
++			if (idx >> bit) & 1 == 1 {
++				term = term * p;
++			} else {
++				term = term * (F::one() + p);
++			}
++		}
++		acc = acc + term;
++		w = w * alpha.clone();
++	}
++	acc
++}
++
++/// Verifies a proof of a composite M4 system.
++///
++/// One-time setup fixes the sub-verifiers and the FRI parameters; a later verification checks one
++/// proof against them. The prover is built from this verifier, so both sides share one set of FRI
++/// parameters.
++///
++/// See [`IOPVerifierM4`] for what a composite proof does and does not establish.
++///
++/// `H` is the hash suite the Merkle commitments and the transcript channel use. One composite
++/// proof commits every sub-system on one channel, so one suite covers the whole system.
++pub struct VerifierM4<H: HashSuite> {
++	/// The IOP verifier, holding the sub-verifier for every sub-system.
++	iop_verifier: IOPVerifierM4,
++	/// The precomputed BaseFold verifier, holding the FRI parameters.
++	iop_compiler: BaseFoldVerifierCompiler<B128>,
++	/// The verifier creates its Merkle transcript channels with the hash suite `H`.
++	_hash_marker: PhantomData<H>,
++}
++
++impl<H> VerifierM4<H>
++where
++	H: HashSuite,
++	Output<H::LeafHash>: DeserializeBytes,
++{
++	/// Builds the verifier for a composite system at the given code rate.
++	///
++	/// # Arguments
++	///
++	/// - `cs`: the composite constraint system.
++	/// - `log_inv_rate`: base-2 logarithm of the inverse Reed-Solomon rate.
++	///
++	/// # Errors
++	///
++	/// Returns an error if the constraint system is invalid.
++	pub fn setup(cs: &ConstraintSystemM4, log_inv_rate: usize) -> Result<Self, Error> {
++		cs.validate()?;
++
++		let iop_verifier = IOPVerifierM4::new(cs);
++
++		// One channel commits every sub-system's oracles into one codeword, and sizing that
++		// codeword is the compiler's job: it batches the specs over all of them. So nothing here
++		// needs to know which sub-system commits the longest oracle.
++		let oracle_schedule = iop_verifier.oracle_schedule();
++
++		// The query count is fixed by the rate and the soundness target.
++		let n_test_queries = calculate_n_test_queries(SECURITY_BITS, log_inv_rate);
++
++		let iop_compiler = BaseFoldVerifierCompiler::new(
++			&Scheme::<H>::new(),
++			oracle_schedule,
++			log_inv_rate,
++			n_test_queries,
++			&MinProofSizeStrategy,
++		);
++
++		Ok(Self {
++			iop_verifier,
++			iop_compiler,
++			_hash_marker: PhantomData,
++		})
++	}
++
++	/// Returns a reference to the IOP verifier.
++	///
++	/// The prover clones this to build its matching `IOPProverM4`.
++	pub const fn iop_verifier(&self) -> &IOPVerifierM4 {
++		&self.iop_verifier
++	}
++
++	/// The precomputed BaseFold verifier compiler.
++	///
++	/// The prover reuses it so both sides share one set of FRI parameters.
++	pub const fn iop_compiler(&self) -> &BaseFoldVerifierCompiler<B128> {
++		&self.iop_compiler
++	}
++
++	/// Verifies one composite proof against the main chip's statement.
++	///
++	/// Creates the IOP channel from the transcript, observes the statement, delegates to
++	/// [`IOPVerifierM4::verify`], then finishes the channel with the combined FRI opening.
++	///
++	/// The observation is this wrapper's step because it is the one place the protocol handles
++	/// concrete words; what it returns is what the IOP verifies against.
++	///
++	/// # Errors
++	///
++	/// Returns an error if any sub-proof or the combined opening fails.
++	pub fn verify<Challenger_>(
++		&self,
++		inout: &[Word],
++		transcript: &mut VerifierTranscript<Challenger_>,
++	) -> Result<(), Error>
++	where
++		Challenger_: Challenger,
++	{
++		let mut channel = self
++			.iop_compiler
++			.create_channel_from_transcript::<H, Challenger_, _>(transcript);
++		let inout = channel.observe_words(inout);
++		for claim in self.iop_verifier.verify(&inout, &mut channel)? {
++			claim.check_native()?;
++		}
++		channel.finish()?;
++
++		Ok(())
++	}
++}
++
++#[cfg(test)]
++mod tests {
++	use binius_frontend::{CircuitBuilder, CircuitM4, Wire, hints::Hint};
++	use binius_hash::StdHashSuite;
++
++	use super::*;
++
++	/// The number of rounds the chip's mixing loop runs, which is what makes it much larger than
++	/// the main chip that calls it.
++	const N_ROUNDS: u32 = 64;
++
++	/// Mixes two words into one, in the same rounds the chip's gates run.
++	fn mix(a: u64, b: u64) -> u64 {
++		(0..N_ROUNDS).fold(a, |acc, i| acc.rotate_left(1) ^ (b >> i))
++	}
++
++	/// The mixed word, which main takes on trust and the chip call constrains.
++	struct Mix;
++
++	impl Hint for Mix {
++		const NAME: &'static str = "mix";
++
++		fn shape(&self, _dimensions: &[usize]) -> (usize, usize) {
++			(2, 1)
++		}
++
++		fn execute(&self, _dimensions: &[usize], inputs: &[Word], outputs: &mut [Word]) {
++			outputs[0] = Word(mix(inputs[0].as_u64(), inputs[1].as_u64()));
++		}
++	}
++
++	/// A chip mixing two inout words into a third, promoted one.
++	fn mix_chip() -> CircuitM4 {
++		let builder = CircuitBuilder::new();
++		let a = builder.add_inout();
++		let b = builder.add_inout();
++		let mut acc = a;
++		for i in 0..N_ROUNDS {
++			acc = builder.bxor(builder.rotl(acc, 1), builder.shr(b, i));
++		}
++		builder.mark_inout(acc);
++		builder.build_m4()
++	}
++
++	/// A composite system whose main chip is far smaller than the chip it calls.
++	///
++	/// Main computes nothing: it takes each mixed word from a hint and calls the chip to constrain
++	/// it. That asymmetry is the point — the two sub-systems commit oracles of different sizes, so
++	/// a setup that sized the code off either one alone would be visibly wrong.
++	fn composite_system(n_calls: usize) -> ConstraintSystemM4 {
++		let builder = CircuitBuilder::new();
++		let chip = builder.add_chip(mix_chip());
++
++		let inputs: Vec<Wire> = (0..n_calls).map(|_| builder.add_inout()).collect();
++		let mut acc = builder.add_constant_64(1);
++		for &word in &inputs {
++			let next = builder.call_hint(Mix, &[], &[acc, word])[0];
++			builder.call_chip(chip, &[acc, word, next]);
++			acc = next;
++		}
++		builder.mark_inout(acc);
++
++		builder.build_m4().to_constraint_system()
++	}
++
++	#[test]
++	fn setup_covers_every_sub_system() {
++		let cs = composite_system(4);
++		let verifier = VerifierM4::<StdHashSuite>::setup(&cs, 1).unwrap();
++		let iop_verifier = verifier.iop_verifier();
++
++		// One sub-verifier per chip, alongside main's.
++		assert_eq!(iop_verifier.chips().len(), cs.chips.len());
++
++		// Four calls reach the one chip, so its batch holds four instances.
++		assert_eq!(iop_verifier.chips()[0].layout().log_instances, 2);
++
++		// The composite list is main's specs followed by each chip's, so nothing is dropped or
++		// duplicated.
++		let expected = iop_verifier.main().oracle_schedule(false).specs().len()
++			+ iop_verifier
++				.chips()
++				.iter()
++				.map(|chip| chip.oracle_schedule().specs().len())
++				.sum::<usize>();
++		assert_eq!(iop_verifier.oracle_schedule().specs().len(), expected);
++	}
++
++	#[test]
++	fn the_code_holds_every_sub_system() {
++		let log_inv_rate = 1;
++		let cs = composite_system(4);
++		let verifier = VerifierM4::<StdHashSuite>::setup(&cs, log_inv_rate).unwrap();
++
++		// The codeword encodes every oracle, so it is at least the encoding of the longest one. A
++		// setup that had handed the compiler one sub-system's specs would fall short of this.
++		let schedule = verifier.iop_verifier().oracle_schedule();
++		let log_max_msg_len = schedule
++			.specs()
++			.iter()
++			.map(|spec| spec.log_msg_len())
++			.max()
++			.unwrap();
++		assert!(verifier.iop_compiler().fri_params().log_len() >= log_max_msg_len + log_inv_rate);
++
++		// The fixture is only worth having if its sub-systems really do differ in size; otherwise
++		// the assertion above would hold however the code was sized.
++		let main_msg_len = verifier
++			.iop_verifier()
++			.main()
++			.oracle_schedule(false)
++			.specs()[0]
++			.log_msg_len();
++		let chip_msg_len =
++			verifier.iop_verifier().chips()[0].oracle_schedule().specs()[0].log_msg_len();
++		assert_ne!(main_msg_len, chip_msg_len);
++	}
++
++	#[test]
++	fn setup_rejects_an_invalid_system() {
++		let mut cs = composite_system(4);
++
++		// Mutation: drop the chip main calls, leaving every call naming a chip that is not there.
++		cs.chips.clear();
++
++		assert!(VerifierM4::<StdHashSuite>::setup(&cs, 1).is_err());
++	}
++}
+diff --git a/crates/m4-verifier/src/lib.rs b/crates/m4-verifier/src/lib.rs
+index 80b3ade..982f597 100644
+--- a/crates/m4-verifier/src/lib.rs
++++ b/crates/m4-verifier/src/lib.rs
+@@ -1,11 +1,14 @@
+-// Copyright 2025 Irreducible Inc.
+-
+-//! Commitment shape and verifier for the data-parallel Binius64 M4 proof system.
+-
+-mod commit;
+-mod composite;
+-mod verify;
+-
+-pub use commit::BatchCommitLayout;
+-pub use composite::{IOPVerifierM4, VerifierM4};
+-pub use verify::{IOPVerifier, Verifier};
++// Copyright 2025 Irreducible Inc.
++
++//! Commitment shape and verifier for the data-parallel Binius64 M4 proof system.
++
++mod commit;
++mod composite;
++mod verify;
++
++pub use commit::BatchCommitLayout;
++pub use composite::{IOPVerifierM4, VerifierM4};
++pub use verify::{IOPVerifier, Verifier};
++
++pub mod zk_config;
++pub use zk_config::ZKVerifierM4;
+diff --git a/crates/m4-verifier/src/verify.rs b/crates/m4-verifier/src/verify.rs
+index 30bb917..1190dba 100644
+--- a/crates/m4-verifier/src/verify.rs
++++ b/crates/m4-verifier/src/verify.rs
+@@ -130,10 +130,10 @@ impl IOPVerifier {
+ 	/// # Errors
+ 	///
+ 	/// Returns an error if the reduction, the ring-switch, or the trace opening fails.
+-	pub fn verify_chip<Channel>(
++	pub fn verify_chip_with_trace<Channel>(
+ 		&self,
+ 		channel: &mut Channel,
+-	) -> Result<WiringEvalClaim<'_, Channel::Elem>, Error>
++	) -> Result<(WiringEvalClaim<'_, Channel::Elem>, Channel::Oracle), Error>
+ 	where
+ 		Channel: IOPVerifierChannel<B128> + WordIPVerifierChannel<B128>,
+ 		Channel::Elem: FieldOps<Scalar = B128> + From<B128>,
+@@ -142,6 +142,7 @@ impl IOPVerifier {
+ 		// The witness is committed without zero-knowledge.
+ 		// TODO: declare `n_witness_elems` once the ring-switch handles a shorter oracle.
+ 		let trace_oracle = channel.recv_oracle(1 << self.layout.log_witness_elems, true)?;
++		let trace_oracle_out = trace_oracle.clone();
+ 
+ 		// Reduce every instance's constraints to one claim on the committed trace.
+ 		// A batch hides its inout words, so the public data is the shared constants alone. They are
+@@ -203,7 +204,19 @@ impl IOPVerifier {
+ 			sumcheck_claim,
+ 		)?;
+ 
+-		Ok(wiring)
++		Ok((wiring, trace_oracle_out))
++	}
++
++	/// Verifies one M4 proof using an IOP channel, discarding the trace oracle handle.
++	pub fn verify_chip<Channel>(
++		&self,
++		channel: &mut Channel,
++	) -> Result<WiringEvalClaim<'_, Channel::Elem>, Error>
++	where
++		Channel: IOPVerifierChannel<B128> + WordIPVerifierChannel<B128>,
++		Channel::Elem: FieldOps<Scalar = B128> + From<B128>,
++	{
++		Ok(self.verify_chip_with_trace(channel)?.0)
+ 	}
+ }
+ 
+diff --git a/crates/m4-verifier/src/zk_config.rs b/crates/m4-verifier/src/zk_config.rs
+new file mode 100644
+index 0000000..0775de4
+--- /dev/null
++++ b/crates/m4-verifier/src/zk_config.rs
+@@ -0,0 +1,189 @@
++// Copyright 2026 The Binius Developers
++
++//! Zero-knowledge verification for the composite M4 proof system.
++//!
++//! This mirrors `binius_verifier::zk_config::ZKVerifier` for `IOPVerifierM4`: the inner
++//! composite verifier (main chip + chip batches on one transcript) is symbolically executed to
++//! build a Spartan outer constraint system, and all inner oracles are marked ZK and committed
++//! through the masked BaseFold compiler.
++
++use std::{marker::PhantomData, sync::Arc};
++
++use binius_core::{
++	constraint_system::m4::ConstraintSystemM4,
++	word::Word,
++};
++use binius_field::Ghash128b as B128;
++use binius_hash::HashSuite;
++use binius_iop::{
++	basefold::compiler::BaseFoldVerifierCompiler,
++	channel::{
++		IOPVerifierChannel,
++		oracle_setup::{DummyElem, OracleSetupChannel},
++	},
++	fri::{self, MinProofSizeStrategy},
++	merkle_tree::BinaryMerkleTreeScheme,
++};
++use binius_ip::channel::WordIPVerifierChannel;
++use binius_spartan_frontend::{
++	compiler::compile,
++	constraint_system::{BlindingInfo, WitnessLayout},
++};
++use binius_spartan_verifier::{
++	IOPVerifier as IronSpartanIOPVerifier,
++	constraint_system::ConstraintSystemPadded,
++	wrapper::{IronSpartanBuilderChannel, ZKWrappedVerifierChannel},
++};
++use binius_transcript::{VerifierTranscript, fiat_shamir::Challenger};
++use binius_utils::DeserializeBytes;
++use binius_verifier::{Error as VerifierError, SECURITY_BITS, protocols::shift::WiringEvalClaim};
++use digest::Output;
++
++use crate::IOPVerifierM4;
++
++/// Zero-knowledge verifier for a composite M4 constraint system.
++#[derive(Clone)]
++pub struct ZKVerifierM4<H: HashSuite> {
++	inner_iop_verifier: IOPVerifierM4,
++	outer_iop_verifier: IronSpartanIOPVerifier<B128>,
++	outer_layout: Arc<WitnessLayout<B128>>,
++	basefold_compiler: BaseFoldVerifierCompiler<B128>,
++	_hash_marker: PhantomData<H>,
++}
++
++impl<H> ZKVerifierM4<H>
++where
++	H: HashSuite,
++	Output<H::LeafHash>: DeserializeBytes,
++{
++	/// Constructs a ZK verifier for a composite M4 system.
++	pub fn setup(constraint_system: ConstraintSystemM4, log_inv_rate: usize) -> Result<Self, Error> {
++		constraint_system.validate()?;
++
++		let inner_iop_verifier = IOPVerifierM4::new(&constraint_system);
++
++		// The main chip's inout words are the statement carried by the channel.
++		let dummy_inout_words =
++			vec![Word::from_u64(0); inner_iop_verifier.main().constraint_system().n_inout];
++
++		let outer_builder = {
++			let mut builder_channel = IronSpartanBuilderChannel::new();
++			let _ = inner_iop_verifier
++				.verify(&dummy_inout_words, &mut builder_channel)
++				.expect("symbolic M4 verify should not fail");
++			builder_channel.finish()
++		};
++		let (outer_cs, outer_layout) = compile(outer_builder);
++
++		let n_test_queries = fri::calculate_n_test_queries(SECURITY_BITS, log_inv_rate);
++		let blinding_info = BlindingInfo::for_fri_queries(n_test_queries);
++		let outer_cs = ConstraintSystemPadded::new(outer_cs, blinding_info);
++		let outer_layout = Arc::new(outer_layout.with_blinding(*outer_cs.blinding_info()));
++		let outer_iop_verifier = IronSpartanIOPVerifier::new(outer_cs);
++
++		// Layout: outer precommit oracle, then every inner M4 oracle (all marked ZK), then the
++		// outer private/mask oracles.
++		let oracle_schedule = {
++			let mut channel = OracleSetupChannel::new(true);
++			<OracleSetupChannel as IOPVerifierChannel<B128>>::recv_oracle(
++				&mut channel,
++				outer_iop_verifier.constraint_system().precommit_len(),
++				true,
++			)
++			.expect("OracleSetupChannel::recv_oracle is infallible");
++			let _ = inner_iop_verifier.verify(&dummy_inout_words, &mut channel);
++			let public = vec![
++				DummyElem::<B128>::default();
++				1 << outer_iop_verifier.constraint_system().log_public()
++			];
++			let _ = outer_iop_verifier.verify((), &public, &mut channel);
++			channel.into_oracle_schedule()
++		};
++
++		let merkle_scheme = BinaryMerkleTreeScheme::<B128, H>::new();
++		let basefold_compiler = BaseFoldVerifierCompiler::new(
++			&merkle_scheme,
++			oracle_schedule,
++			log_inv_rate,
++			n_test_queries,
++			&MinProofSizeStrategy,
++		);
++
++		Ok(Self {
++			inner_iop_verifier,
++			outer_iop_verifier,
++			outer_layout,
++			basefold_compiler,
++			_hash_marker: PhantomData,
++		})
++	}
++
++	pub const fn inner_iop_verifier(&self) -> &IOPVerifierM4 {
++		&self.inner_iop_verifier
++	}
++
++	pub const fn outer_iop_verifier(&self) -> &IronSpartanIOPVerifier<B128> {
++		&self.outer_iop_verifier
++	}
++
++	pub fn outer_layout(&self) -> &WitnessLayout<B128> {
++		&self.outer_layout
++	}
++
++	pub fn outer_layout_arc(&self) -> Arc<WitnessLayout<B128>> {
++		Arc::clone(&self.outer_layout)
++	}
++
++	pub const fn basefold_compiler(&self) -> &BaseFoldVerifierCompiler<B128> {
++		&self.basefold_compiler
++	}
++
++	pub fn verify<Challenger_: Challenger>(
++		&self,
++		inout: &[Word],
++		transcript: &mut VerifierTranscript<Challenger_>,
++	) -> Result<(), Error> {
++		let channel = self
++			.basefold_compiler
++			.create_channel_from_transcript::<H, Challenger_, _>(transcript);
++		let mut wrapped_channel = ZKWrappedVerifierChannel::new(
++			channel,
++			&self.outer_iop_verifier,
++			Arc::clone(&self.outer_layout),
++		)?;
++
++		{
++			let inout = wrapped_channel.observe_words(inout);
++			let claims = self.inner_iop_verifier.verify(&inout, &mut wrapped_channel)?;
++
++			for claim in claims {
++				let public_value = |elem| {
++					wrapped_channel
++						.public_value(elem)
++						.expect("a public claim and its inputs are public wires")
++				};
++				WiringEvalClaim {
++					inputs: claim.inputs.iter().map(public_value).collect(),
++					claimed: public_value(&claim.claimed),
++					eval_fn: claim.eval_fn,
++				}
++				.check_native()
++				.map_err(VerifierError::from)
++				.map_err(Error::from)?;
++			}
++		}
++
++		wrapped_channel.finish()?;
++		Ok(())
++	}
++}
++
++#[derive(Debug, thiserror::Error)]
++pub enum Error {
++	#[error("inner verification error: {0}")]
++	InnerVerification(#[from] VerifierError),
++	#[error("outer verification error: {0}")]
++	OuterVerification(#[from] binius_spartan_verifier::Error),
++	#[error("constraint system error: {0}")]
++	ConstraintSystem(#[from] binius_core::ConstraintSystemError),
++}
+diff --git a/crates/prover/src/prove.rs b/crates/prover/src/prove.rs
+index b74c0c2..79eb092 100644
+--- a/crates/prover/src/prove.rs
++++ b/crates/prover/src/prove.rs
+@@ -82,12 +82,12 @@ impl IOPProver {
+ 	///
+ 	/// This is the core proving logic, independent of the specific IOP compilation strategy.
+ 	/// For most users, [`Prover::prove`] is the simpler interface.
+-	pub fn prove<A, P, Channel>(
++	pub fn prove_with_trace<A, P, Channel>(
+ 		&self,
+ 		witness: &ValueVec,
+ 		channel: &mut Channel,
+ 		alloc: &A,
+-	) -> Result<(), Error>
++	) -> Result<(Channel::Oracle, FieldVec<P, A>), Error>
+ 	where
+ 		A: Allocator,
+ 		P: PackedField<Scalar = B128>,
+@@ -263,10 +263,27 @@ impl IOPProver {
+ 
+ 		// Prove oracle relations via channel (runs BaseFold internally). The intmul pushforward
+ 		// relation, when the IntMul reduction ran, was already queued inside phase 5.
++		let trace_oracle_out = trace_oracle.clone();
+ 		channel.prove_oracle_relation(trace_oracle, rs_eq_ind, sumcheck_claim);
+ 
+ 		drop(pcs_guard);
+ 
++		Ok((trace_oracle_out, witness_packed))
++	}
++
++	/// Proves using an IOP channel interface, discarding the trace oracle and packed witness.
++	pub fn prove<A, P, Channel>(
++		&self,
++		witness: &ValueVec,
++		channel: &mut Channel,
++		alloc: &A,
++	) -> Result<(), Error>
++	where
++		A: Allocator,
++		P: PackedField<Scalar = B128>,
++		Channel: IOPProverChannel<P, A> + WordIPProverChannel<B128, Word = Word>,
++	{
++		self.prove_with_trace::<A, P, Channel>(witness, channel, alloc)?;
+ 		Ok(())
+ 	}
+ }
+diff --git a/crates/verifier/src/verify.rs b/crates/verifier/src/verify.rs
+index 0cca39a..44ae55d 100644
+--- a/crates/verifier/src/verify.rs
++++ b/crates/verifier/src/verify.rs
+@@ -160,11 +160,11 @@ impl IOPVerifier {
+ 	/// The reduction's wiring evaluation comes back as a [`WiringEvalClaim`] rather than being
+ 	/// checked here, so the caller chooses how the constraint system is read: by computing the
+ 	/// evaluation, or by any other argument that opens the claim.
+-	pub fn verify<Channel>(
++	pub fn verify_with_trace<Channel>(
+ 		&self,
+ 		inout: &[Channel::Word],
+ 		channel: &mut Channel,
+-	) -> Result<WiringEvalClaim<'_, Channel::Elem>, Error>
++	) -> Result<(WiringEvalClaim<'_, Channel::Elem>, Channel::Oracle), Error>
+ 	where
+ 		Channel: IOPVerifierChannel<B128> + WordIPVerifierChannel<B128>,
+ 		Channel::Elem: FieldOps<Scalar = B128> + From<B128>,
+@@ -198,6 +198,7 @@ impl IOPVerifier {
+ 		// witness-dependent (masked in a ZK proof).
+ 		// TODO: declare `n_witness_elems` once the ring-switch handles a shorter oracle.
+ 		let trace_oracle = channel.recv_oracle(1 << self.log_witness_elems(), true)?;
++		let trace_oracle_out = trace_oracle.clone();
+ 
+ 		// Reduce every constraint to one claim on the committed trace.
+ 		let cs = self.constraint_system();
+@@ -282,7 +283,20 @@ impl IOPVerifier {
+ 
+ 		drop(pcs_guard);
+ 
+-		Ok(wiring)
++		Ok((wiring, trace_oracle_out))
++	}
++
++	/// Verifies a proof using an IOP channel, discarding the trace oracle handle.
++	pub fn verify<Channel>(
++		&self,
++		inout: &[Channel::Word],
++		channel: &mut Channel,
++	) -> Result<WiringEvalClaim<'_, Channel::Elem>, Error>
++	where
++		Channel: IOPVerifierChannel<B128> + WordIPVerifierChannel<B128>,
++		Channel::Elem: FieldOps<Scalar = B128> + From<B128>,
++	{
++		Ok(self.verify_with_trace(inout, channel)?.0)
+ 	}
+ 
+ 	/// Observes the statement, verifies against it, and discharges the wiring claim in the field.

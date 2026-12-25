@@ -43,6 +43,9 @@ pub struct ChipBlock {
     pub p: Params,
     pub n_steps: usize,
     pub n_chip_inout: usize,
+    /// (link wire, source argument wire) pairs: the linkage segment at the tail of main's
+    /// private segment copies the arguments the calls pass to their chips.
+    pub link_src: Vec<(Wire, Wire)>,
 }
 pub fn build_block_chip_n(p: Params, n_steps: usize, n_chips: usize) -> ChipBlock {
     let n_chips = n_chips.max(1);
@@ -59,6 +62,7 @@ pub fn build_block_chip_n(p: Params, n_steps: usize, n_chips: usize) -> ChipBloc
     let zn: [Val; Z_LEN] = std::array::from_fn(|_| alloc_vec(&b));
     let mut states: Vec<[Val; Z_LEN]> = vec![z0];
     let mut named_all: Vec<Vec<Val>> = Vec::with_capacity(n_steps);
+    let mut call_args: Vec<Vec<Wire>> = Vec::with_capacity(n_steps);
     for i in 0..n_steps {
         let next: [Val; Z_LEN] = std::array::from_fn(|_| alloc_wit(&b));
         let named: Vec<Val> = (0..names.len()).map(|_| alloc_wit(&b)).collect();
@@ -74,6 +78,7 @@ pub fn build_block_chip_n(p: Params, n_steps: usize, n_chips: usize) -> ChipBloc
         }
         assert_eq!(wires.len(), n_chip_inout, "the number of call arguments does not match the sub-circuit inout");
         b.call_chip(chip_refs[i % n_chips], &wires);
+        call_args.push(wires);
         states.push(next);
         named_all.push(named);
     }
@@ -81,6 +86,32 @@ pub fn build_block_chip_n(p: Params, n_steps: usize, n_chips: usize) -> ChipBloc
     for i in 0..Z_LEN {
         for j in 0..4 {
             b.assert_eq(format!("zn[{i}][{j}]"), last[i][j], zn[i][j]);
+        }
+    }
+    // Chip-call linkage segments, appended at the tail of main's private segment.
+    // One segment per chip in chip-id order; segment k has `n_chip_inout << log_instances_k`
+    // words, ordered wire-major with the instance index low, copying the arguments every call
+    // passes to that chip. Padding instances repeat the last active call, which is the same
+    // convention witness generation uses. The IOP linkage check binds these words to the chip's
+    // committed inout rows.
+    let mut chip_calls: Vec<Vec<&Vec<Wire>>> = vec![Vec::new(); n_chips];
+    for (step, args) in call_args.iter().enumerate() {
+        chip_calls[step % n_chips].push(args);
+    }
+    let mut link_src: Vec<(Wire, Wire)> = Vec::new();
+    for (chip_k, calls) in chip_calls.iter().enumerate() {
+        if calls.is_empty() {
+            continue;
+        }
+        let n_active = calls.len();
+        let n_instances = n_active.next_power_of_two();
+        for word in 0..n_chip_inout {
+            for inst in 0..n_instances {
+                let src = calls[inst.min(n_active - 1)][word];
+                let link = b.add_witness();
+                b.assert_eq(format!("link[{chip_k}][{word}][{inst}]"), link, src);
+                link_src.push((link, src));
+            }
         }
     }
     let circuit = b.build_m4();
@@ -94,6 +125,7 @@ pub fn build_block_chip_n(p: Params, n_steps: usize, n_chips: usize) -> ChipBloc
         p,
         n_steps,
         n_chip_inout,
+        link_src,
     }
 }
 pub fn eval_states(
@@ -235,6 +267,11 @@ impl ChipBlock {
                         }
                     }
                 }
+            }
+            // Linkage segment: copy each call argument onto its link wire.
+            for &(link, src) in &self.link_src {
+                let v = f[src];
+                f[link] = v;
             }
         });
         w.map_err(|e| {

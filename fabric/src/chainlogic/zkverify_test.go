@@ -20,7 +20,7 @@ func TestZKCircuitIDAndFingerprint(t *testing.T) {
 func TestZKCircuitDigest(t *testing.T) {
 	p := DefaultZKParams()
 	cid := p.CircuitID()
-	const want = "13065a070926d762f7eb6ead5c97b31b57278174eec97afe7ce7aa3c0e80920d"
+	const want = "ebbd4b692f8e41f6f2d00b324a77e185736ade450e7d900059d5f3987b9ba30c"
 	if got := p.CircuitDigest(cid, 1); got != want {
 		t.Fatalf("circuit_digest(cid,1) = %s, expected %s", got, want)
 	}
@@ -31,7 +31,7 @@ func TestZKCircuitDigest(t *testing.T) {
 func TestZKVkDigestChip(t *testing.T) {
 	p := DefaultZKParams()
 	cid := p.CircuitID()
-	const want = "e3911bfccd2fd7c954c5f623bd18a3199802fccfb5b9da12eaf78fb73f0e3c58"
+	const want = "efd6eed6a1531b3f01c8b2d35d9ccb2f12572b70da5601d3605e3c02f61efd6f"
 	if got := p.VkDigestChip(cid, 1, 0, 162493); got != want {
 		t.Fatalf("vk_digest_chip = %s, expected %s", got, want)
 	}

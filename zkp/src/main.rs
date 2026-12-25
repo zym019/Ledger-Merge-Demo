@@ -11,7 +11,7 @@ use binius_verifier::transcript::{ProverTranscript, VerifierTranscript};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use circuit::{Params, Z_LEN};
-const VERSION_TAG: &str = "pocdemo/zk_binius/v2";
+const VERSION_TAG: &str = "pocdemo/zk_binius/v2-zk";
 fn max_chunk() -> usize {
     crate::gadget::max_chunk()
 }
@@ -824,20 +824,27 @@ struct SegCtx {
     n_chips: usize,
     bc: crate::chip::ChipBlock,
     cs: binius_core::constraint_system::m4::ConstraintSystemM4,
-    prover: binius_m4_prover::ProverM4<binius_prover::OptimalPackedB128, Sha256HashSuite>,
+    prover: binius_m4_prover::zk_config::ZKProverM4<
+        binius_prover::OptimalPackedB128,
+        Sha256HashSuite,
+    >,
 }
 impl SegCtx {
     fn build(p: &Params, n_steps: usize, n_chips: usize) -> Result<Self, String> {
         let t = Instant::now();
         let bc = crate::chip::build_block_chip_n(p.clone(), n_steps, n_chips);
-        let cs = bc.circuit.to_constraint_system();
-        let verifier = binius_m4_verifier::VerifierM4::<Sha256HashSuite>::setup(&cs, log_inv_rate())
-            .map_err(|e| format!("M4 verifier setup failed: {e}"))?;
-        let prover = binius_m4_prover::ProverM4::<
+        let cs_for_setup = bc.circuit.to_constraint_system();
+        let verifier = binius_m4_verifier::zk_config::ZKVerifierM4::<Sha256HashSuite>::setup(
+            cs_for_setup,
+            log_inv_rate(),
+        )
+        .map_err(|e| format!("M4 ZK verifier setup failed: {e}"))?;
+        let prover = binius_m4_prover::zk_config::ZKProverM4::<
             binius_prover::OptimalPackedB128,
             Sha256HashSuite,
         >::setup(&verifier);
         drop(verifier);
+        let cs = bc.circuit.to_constraint_system();
         if std::env::var("ZK_PHASE").is_ok() {
             eprintln!(
                 "[cache] rebuilt segment context n={n_steps} chips={n_chips} ({:.3}s)",
@@ -876,9 +883,10 @@ fn prove_segment(
             .map_err(|e| format!("M4 witness self-check failed: {e}"))?;
     }
     let mut pt = ProverTranscript::new(StdChallenger::default());
+    let mut rng = zk_rng();
     seg.prover
-        .prove(&w, &mut pt)
-        .map_err(|e| format!("M4 prove failed: {e}"))?;
+        .prove(&w, &mut rng, &mut pt)
+        .map_err(|e| format!("M4 ZK prove failed: {e}"))?;
     let proof = pt.finalize();
     let main_and = seg.cs.main.cs.and_constraints.len();
     let chip_and: usize = seg
@@ -1045,6 +1053,43 @@ fn prove_chip(
         msg,
     })
 }
+/// Fills a 32-byte RNG seed from the OS.
+///
+/// `ZK_RNG_SEED` is a TEST-ONLY override: with it set the proof masks are deterministic, which
+/// destroys zero-knowledge. Never set it in production.
+fn zk_seed_bytes() -> [u8; 32] {
+    if let Ok(v) = std::env::var("ZK_RNG_SEED") {
+        if let Ok(x) = v.trim().parse::<u64>() {
+            let mut seed = [0u8; 32];
+            seed[..8].copy_from_slice(&x.to_le_bytes());
+            return seed;
+        }
+    }
+    use std::io::Read;
+    let mut seed = [0u8; 32];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut seed).is_ok() {
+            return seed;
+        }
+    }
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let t = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let pid = std::process::id() as u64;
+    for i in 0..4 {
+        let v = t.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(pid.wrapping_add(i as u64));
+        seed[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    seed
+}
+
+fn zk_rng() -> binius_m4_prover::zk_config::rand::rngs::StdRng {
+    use binius_m4_prover::zk_config::rand::SeedableRng;
+    binius_m4_prover::zk_config::rand::rngs::StdRng::from_seed(zk_seed_bytes())
+}
+
 fn log_inv_rate() -> usize {
     std::env::var("ZK_LOG_INV_RATE")
         .ok()
@@ -1054,19 +1099,30 @@ fn log_inv_rate() -> usize {
 struct VerCtx {
     n_steps: usize,
     n_chips: usize,
-    cs: binius_core::constraint_system::m4::ConstraintSystemM4,
-    verifier: binius_m4_verifier::VerifierM4<Sha256HashSuite>,
+    main_and: usize,
+    chip_and: usize,
+    verifier: binius_m4_verifier::zk_config::ZKVerifierM4<Sha256HashSuite>,
 }
 impl VerCtx {
     fn build(p: &Params, n_steps: usize, n_chips: usize) -> Result<Self, String> {
         let bc = crate::chip::build_block_chip_n(p.clone(), n_steps, n_chips);
         let cs = bc.circuit.to_constraint_system();
-        let verifier = binius_m4_verifier::VerifierM4::<Sha256HashSuite>::setup(&cs, log_inv_rate())
-            .map_err(|e| format!("M4 verifier setup failed: {e}"))?;
+        let main_and = cs.main.cs.and_constraints.len();
+        let chip_and: usize = cs
+            .chips
+            .iter()
+            .map(|(c, _)| c.cs.and_constraints.len())
+            .sum();
+        let verifier = binius_m4_verifier::zk_config::ZKVerifierM4::<Sha256HashSuite>::setup(
+            cs,
+            log_inv_rate(),
+        )
+        .map_err(|e| format!("M4 ZK verifier setup failed: {e}"))?;
         Ok(Self {
             n_steps,
             n_chips,
-            cs,
+            main_and,
+            chip_and,
             verifier,
         })
     }
@@ -1084,13 +1140,8 @@ fn verify_segment(
         *ctx = Some(VerCtx::build(p, req.num_steps, n_chips)?);
     }
     let seg = ctx.as_ref().expect("VerCtx built");
-    let cs = &seg.cs;
-    let main_and = cs.main.cs.and_constraints.len();
-    let chip_and: usize = cs
-        .chips
-        .iter()
-        .map(|(c, _)| c.cs.and_constraints.len())
-        .sum();
+    let main_and = seg.main_and;
+    let chip_and = seg.chip_and;
     let want_cd = circuit_digest(&req.circuit_id, p, req.num_steps);
     let want_vk = vk_digest_chip(&req.circuit_id, p, req.num_steps, main_and, chip_and);
     if req.circuit_digest.is_empty() || req.circuit_digest != want_cd {
@@ -1264,4 +1315,97 @@ fn main() {
         }
     };
     std::process::exit(rc);
+}
+
+
+#[cfg(test)]
+mod g2_link_tests {
+    use super::*;
+    use binius_core::constraint_system::m4::WitnessM4;
+
+    fn load(path: &str) -> ProveReq {
+        let raw = std::fs::read_to_string(path).expect("payload file");
+        serde_json::from_str::<ProveReq>(&raw).expect("payload json")
+    }
+
+    fn prove_zk(
+        prover: &binius_m4_prover::zk_config::ZKProverM4<
+            binius_prover::OptimalPackedB128,
+            Sha256HashSuite,
+        >,
+        w: &WitnessM4,
+        seed: u64,
+    ) -> Vec<u8> {
+        use binius_m4_prover::zk_config::rand::SeedableRng;
+        let mut pt = ProverTranscript::new(StdChallenger::default());
+        let mut rng = binius_m4_prover::zk_config::rand::rngs::StdRng::seed_from_u64(seed);
+        prover.prove(w, &mut rng, &mut pt).expect("zk prove");
+        pt.finalize()
+    }
+
+    fn verify_zk(
+        verifier: &binius_m4_verifier::zk_config::ZKVerifierM4<Sha256HashSuite>,
+        proof: Vec<u8>,
+        inout: &[Word],
+    ) -> bool {
+        let mut vt = VerifierTranscript::new(StdChallenger::default(), proof);
+        verifier.verify(inout, &mut vt).is_ok() && vt.finalize().is_ok()
+    }
+
+    #[test]
+    fn chip_link_rejects_spliced_block_witness() {
+        let (Ok(pa), Ok(pb)) = (std::env::var("SPLICE_A"), std::env::var("SPLICE_B")) else {
+            eprintln!("skipping: set SPLICE_A and SPLICE_B to two one-step block payloads");
+            return;
+        };
+        let ra = load(&pa);
+        let rb = load(&pb);
+        let p = params_from(&[]).expect("params");
+        let bc = crate::chip::build_block_chip_n(p.clone(), 1, 1);
+        let wa = bc.witness(&ra.z0, &ra.zn, &ra.states, &ra.steps).expect("wa");
+        let wb = bc.witness(&rb.z0, &rb.zn, &rb.states, &rb.steps).expect("wb");
+        let cs = bc.circuit.to_constraint_system();
+        assert!(wa.verify(&cs).is_ok(), "honest A must satisfy cs");
+        assert!(wb.verify(&cs).is_ok(), "honest B must satisfy cs");
+
+        let verifier = binius_m4_verifier::zk_config::ZKVerifierM4::<Sha256HashSuite>::setup(
+            bc.circuit.to_constraint_system(),
+            log_inv_rate(),
+        )
+        .expect("zk verifier setup");
+        let prover = binius_m4_prover::zk_config::ZKProverM4::<
+            binius_prover::OptimalPackedB128,
+            Sha256HashSuite,
+        >::setup(&verifier);
+
+        let mut inout_a = state_words(&ra.z0, "z0").expect("z0");
+        inout_a.extend(state_words(&ra.zn, "zn").expect("zn"));
+
+        let ok_honest = verify_zk(&verifier, prove_zk(&prover, &wa, 11), &inout_a);
+        assert!(ok_honest, "honest A with matching chip table must verify");
+
+        let WitnessM4 { main: main_a, tables: _ } = wa;
+        let WitnessM4 { main: _, tables: tables_b } = wb;
+        let spliced = WitnessM4 { main: main_a, tables: tables_b };
+        assert!(spliced.verify(&cs).is_err(), "cs check rejects spliced witness");
+
+        // The honest prover refuses to finish the outer proof when the linkage claim is non-zero
+        // (the outer circuit asserts claim == 0), so rejection may surface as a panic in the
+        // prover; if a proof is produced, verification must reject it.
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let spliced_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            verify_zk(&verifier, prove_zk(&prover, &spliced, 13), &inout_a)
+        }));
+        std::panic::set_hook(prev_hook);
+        match spliced_result {
+            Err(_) => {
+                eprintln!("spliced witness rejected: ZK prover refused to finish the outer proof");
+            }
+            Ok(ok) => assert!(
+                !ok,
+                "spliced main(A)+chips(B) must be rejected by the chip-link relation"
+            ),
+        }
+    }
 }

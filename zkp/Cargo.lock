@@ -213,11 +213,15 @@ dependencies = [
  "binius-m4-verifier",
  "binius-math",
  "binius-prover",
+ "binius-spartan-frontend",
+ "binius-spartan-prover",
  "binius-transcript",
  "binius-utils",
  "binius-verifier",
  "bytemuck",
  "digest 0.11.3",
+ "rand",
+ "thiserror",
  "tracing",
 ]
 
@@ -231,10 +235,13 @@ dependencies = [
  "binius-iop",
  "binius-ip",
  "binius-math",
+ "binius-spartan-frontend",
+ "binius-spartan-verifier",
  "binius-transcript",
  "binius-utils",
  "binius-verifier",
  "digest 0.11.3",
+ "thiserror",
 ]
 
 [[package]]

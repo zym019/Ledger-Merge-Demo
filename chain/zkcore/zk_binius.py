@@ -10,7 +10,7 @@ from .hashing import HASH_TAG as _HASH_WANT, HASH_BITS as _HASH_BITS, HASH_BYTES
 
 _FEATURE_FLAG = " (set config.zkp.json.hash and POC_HASH to the same value, then `bash run.sh reset`)"
 
-TAG = "pocdemo/zk_binius/v2"
+TAG = "pocdemo/zk_binius/v2-zk"
 
 _HASH_CACHE = {}
 _HASH_WARNED = set()

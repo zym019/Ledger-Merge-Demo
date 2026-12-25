@@ -10,7 +10,7 @@ import (
 	"strings"
 	"sync"
 )
-const ZKVersionTag = "pocdemo/zk_binius/v2"
+const ZKVersionTag = "pocdemo/zk_binius/v2-zk"
 func (p ZKParams) Sig() string {
 	return fmt.Sprintf("k%d_d%d_t%d_y%d_ty%d_n%d",
 		p.KDepth, p.Depth, p.TXDepth, p.YDepth, p.TreeY, p.NSrc)

@@ -1,8 +1,8 @@
 {
   "binary": "zkp/bin/zk_binius.sha3-512",
-  "sha256": "9eda6b5d8039d146938d96b081efff4b90e56bb426539268782e64c7ea746a71",
-  "size": 4848088,
-  "src_digest": "ec7dabe9dc6db7653129738f1eb9b3a1524b0f461b527ff86e17a0a5848d5381",
+  "sha256": "a818bfa14f93294eb0aab0dba968ca871000d5f03d48dfc57f62c9692b489b97",
+  "size": 5881024,
+  "src_digest": "5e738390ba7b33e4631b462ae75b1f01b586efaa816e07782d5e7d16599f211d",
   "src_files": [
     "src/chip.rs",
     "src/circuit.rs",
@@ -11,9 +11,9 @@
     "src/witness.rs",
     "Cargo.toml"
   ],
-  "deps_digest": "e4d3593eb279a67093bcdfb86d80e886a0eec1ad6ac88894dbe139a12a0af776",
+  "deps_digest": "e15de7dbb0f49584ea5df4a4d257cd095306011bc78bb7e98ced599edfacaf7c",
   "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
   "rustflags": "-C target-cpu=x86-64-v3",
-  "built_at": "2026-12-12T20:42:05+0800",
+  "built_at": "2026-12-25T10:50:35+0800",
   "comment": "zk_binius recorded fingerprint -- written automatically by `bash zkp/build.sh`; after changing zkp/src you must rebuild and re-pin, otherwise check.py C10 refuses to start."
 }

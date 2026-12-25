@@ -13,7 +13,7 @@ import (
 	"fabric/headerhash"
 )
 const (
-	zkTAG     = "pocdemo/zk_binius/v2"
+	zkTAG     = "pocdemo/zk_binius/v2-zk"
 	zkBaseID  = "poc_xaddr"
 	zkZLen    = 19
 	zkChainAt = 9

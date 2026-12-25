@@ -19,12 +19,12 @@ func TestDigestParity(t *testing.T) {
 		n      int
 		cd, vk string
 	}{
-		{1, "13065a070926d762f7eb6ead5c97b31b57278174eec97afe7ce7aa3c0e80920d",
-			"e3911bfccd2fd7c954c5f623bd18a3199802fccfb5b9da12eaf78fb73f0e3c58"},
-		{3, "4de8e0b682d9e876055e8420862cd74c5d83dd088a0f353fa1067696f3761c4c",
-			"9cf12370dde293ba2b8ad5a8930eed42cbf3961666e3ed68346fb61f45752243"},
-		{64, "8ffd1916e385a8706c5b97af31267c0a4bf2319e19d08161cce33237efacc287",
-			"79b5ba8f62bb4380d48914ffd20eae05639d0e1969fb06b6ed6d4b74f469c66c"},
+		{1, "ebbd4b692f8e41f6f2d00b324a77e185736ade450e7d900059d5f3987b9ba30c",
+			"efd6eed6a1531b3f01c8b2d35d9ccb2f12572b70da5601d3605e3c02f61efd6f"},
+		{3, "fefe7d3b7065ea8fc21d2d70e436c4f351621253e1e10eb4a3e57dd60672265c",
+			"2cce97c599d4a3b01f62a5d0d07cfd120e330ac3ddd92f0ecc3c23feb0aad34e"},
+		{64, "fdd7fa2e254308d13318f4e261b377165d16132189c79b4b05c53950dead116f",
+			"a33c471317dcfdfa61b252415b82bf2f7d4288b2dd6bcad27bf7236b3aae1dcd"},
 	}
 	for _, c := range cases {
 		if got := CircuitDigest(cid, c.n, p); got != c.cd {
